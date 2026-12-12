@@ -15,23 +15,20 @@ import (
 	"github.com/fystack/multichain-indexer/pkg/common/constant"
 	"github.com/fystack/multichain-indexer/pkg/common/enum"
 	"github.com/fystack/multichain-indexer/pkg/common/types"
-	"github.com/fystack/multichain-indexer/pkg/infra"
 	"github.com/shopspring/decimal"
 )
 
 const (
-	stellarPaymentsPageLimit          = 200
-	stellarOperationsPageLimit        = 200
-	stellarEffectsPageLimit           = 200
-	stellarBurnAddress                = "stellar:burn"
-	stellarClaimableBalanceStateScope = "stellar_claimable_balance"
+	stellarPaymentsPageLimit   = 200
+	stellarOperationsPageLimit = 200
+	stellarEffectsPageLimit    = 200
+	stellarBurnAddress         = "stellar:burn"
 )
 
 type StellarIndexer struct {
 	chainName   string
 	config      config.ChainConfig
 	failover    *rpc.Failover[stellar.StellarAPI]
-	kvstore     infra.KVStore
 	pubkeyStore PubkeyStore
 }
 
@@ -39,14 +36,12 @@ func NewStellarIndexer(
 	chainName string,
 	cfg config.ChainConfig,
 	failover *rpc.Failover[stellar.StellarAPI],
-	kvstore infra.KVStore,
 	pubkeyStore PubkeyStore,
 ) *StellarIndexer {
 	return &StellarIndexer{
 		chainName:   chainName,
 		config:      cfg,
 		failover:    failover,
-		kvstore:     kvstore,
 		pubkeyStore: pubkeyStore,
 	}
 }
@@ -313,8 +308,10 @@ func (s *StellarIndexer) shouldProcessOperation(operation stellar.Operation) boo
 		}
 		txType, _, ok := stellarAssetFromOperation(operation.Asset)
 		return ok && txType == constant.TxTypeTokenTransfer && strings.TrimSpace(operation.Amount) != ""
-	case "create_claimable_balance", "claim_claimable_balance", "clawback_claimable_balance":
-		return true
+	case "create_claimable_balance":
+		return s.config.TwoWayIndexing && s.isMonitoredAddress(operation.SourceAccount)
+	case "claim_claimable_balance":
+		return s.isMonitoredAddress(operation.Claimant)
 	default:
 		return false
 	}
@@ -469,13 +466,6 @@ func (s *StellarIndexer) convertPayment(
 	return tx, true
 }
 
-type stellarClaimableBalanceState struct {
-	Asset         string   `json:"asset"`
-	Amount        string   `json:"amount"`
-	SourceAccount string   `json:"source_account"`
-	Claimants     []string `json:"claimants"`
-}
-
 func (s *StellarIndexer) convertOperation(
 	operation stellar.Operation,
 	effects []stellar.Effect,
@@ -497,8 +487,6 @@ func (s *StellarIndexer) convertOperation(
 		return s.convertCreateClaimableBalanceOperation(operation, effects, txDetail, ledgerSequence, blockHash, transferIndex, ledgerTimestamp)
 	case "claim_claimable_balance":
 		return s.convertClaimClaimableBalanceOperation(operation, effects, txDetail, ledgerSequence, blockHash, transferIndex, ledgerTimestamp)
-	case "clawback_claimable_balance":
-		return s.convertClawbackClaimableBalanceOperation(operation)
 	default:
 		return types.Transaction{}, false, nil
 	}
@@ -541,8 +529,9 @@ func (s *StellarIndexer) convertCreateClaimableBalanceOperation(
 	transferIndex string,
 	ledgerTimestamp uint64,
 ) (types.Transaction, bool, error) {
-	if s.kvstore == nil {
-		return types.Transaction{}, false, fmt.Errorf("stellar claimable balance state requires kvstore")
+	sourceAccount := normalizeStellarAddress(operation.SourceAccount)
+	if !s.config.TwoWayIndexing || !s.isMonitoredAddress(sourceAccount) {
+		return types.Transaction{}, false, nil
 	}
 
 	effect := findStellarEffect(effects, "claimable_balance_created")
@@ -567,23 +556,7 @@ func (s *StellarIndexer) convertCreateClaimableBalanceOperation(
 		return types.Transaction{}, false, nil
 	}
 
-	sourceAccount := normalizeStellarAddress(operation.SourceAccount)
 	claimants := stellarClaimantAddresses(operation.Claimants)
-	state := stellarClaimableBalanceState{
-		Asset:         asset,
-		Amount:        amount,
-		SourceAccount: sourceAccount,
-		Claimants:     claimants,
-	}
-	if err := s.saveClaimableBalanceState(balanceID, state); err != nil {
-		return types.Transaction{}, false, err
-	}
-
-	shouldEmit := s.config.TwoWayIndexing && s.isMonitoredAddress(sourceAccount)
-	if !shouldEmit {
-		return types.Transaction{}, false, nil
-	}
-
 	tx := s.newOperationTransaction(operation, txDetail, ledgerSequence, blockHash, transferIndex, ledgerTimestamp)
 	tx.FromAddress = sourceAccount
 	tx.AssetAddress = assetAddress
@@ -610,57 +583,29 @@ func (s *StellarIndexer) convertClaimClaimableBalanceOperation(
 	if balanceID == "" {
 		return types.Transaction{}, false, nil
 	}
-	state, found, err := s.loadClaimableBalanceState(balanceID)
-	if err != nil {
-		return types.Transaction{}, false, err
-	}
-	if found {
-		if err := s.deleteClaimableBalanceState(balanceID); err != nil {
-			return types.Transaction{}, false, err
-		}
-	} else {
-		state, found = stellarClaimableBalanceStateFromEffect(findStellarEffect(effects, "claimable_balance_claimed"))
-		if !found {
-			return types.Transaction{}, false, nil
-		}
-	}
-
 	claimant := normalizeStellarAddress(operation.Claimant)
 	if claimant == "" || !s.isMonitoredAddress(claimant) {
 		return types.Transaction{}, false, nil
 	}
 
-	txType, assetAddress, ok := stellarAssetFromOperation(state.Asset)
-	if !ok || strings.TrimSpace(state.Amount) == "" {
+	effect := findStellarEffect(effects, "claimable_balance_claimed")
+	if effect == nil {
+		return types.Transaction{}, false, nil
+	}
+	amount := strings.TrimSpace(effect.Amount)
+	txType, assetAddress, ok := stellarAssetFromOperation(effect.Asset)
+	if !ok || amount == "" {
 		return types.Transaction{}, false, nil
 	}
 
 	tx := s.newOperationTransaction(operation, txDetail, ledgerSequence, blockHash, transferIndex, ledgerTimestamp)
 	tx.ToAddress = claimant
 	tx.AssetAddress = assetAddress
-	tx.Amount = strings.TrimSpace(state.Amount)
+	tx.Amount = amount
 	tx.Type = txType
 	tx.SetMetadata(types.MetadataKeySubtype, "claim_claimable_balance")
 	tx.SetMetadata(types.MetadataKeyClaimableID, balanceID)
 	return tx, true, nil
-}
-
-func (s *StellarIndexer) convertClawbackClaimableBalanceOperation(
-	operation stellar.Operation) (types.Transaction, bool, error) {
-	balanceID := strings.TrimSpace(operation.BalanceID)
-	if balanceID == "" {
-		return types.Transaction{}, false, nil
-	}
-	_, found, err := s.loadClaimableBalanceState(balanceID)
-	if err != nil {
-		return types.Transaction{}, false, err
-	}
-	if found {
-		if err := s.deleteClaimableBalanceState(balanceID); err != nil {
-			return types.Transaction{}, false, err
-		}
-	}
-	return types.Transaction{}, false, nil
 }
 
 func (s *StellarIndexer) newOperationTransaction(
@@ -735,33 +680,6 @@ func stellarDestinationMuxedID(payment stellar.Payment) string {
 	return strings.TrimSpace(payment.ToMuxedID)
 }
 
-func (s *StellarIndexer) saveClaimableBalanceState(balanceID string, state stellarClaimableBalanceState) error {
-	if s.kvstore == nil {
-		return fmt.Errorf("stellar claimable balance state requires kvstore")
-	}
-	return s.kvstore.SetAny(s.claimableBalanceStateKey(balanceID), state)
-}
-
-func (s *StellarIndexer) loadClaimableBalanceState(balanceID string) (stellarClaimableBalanceState, bool, error) {
-	if s.kvstore == nil {
-		return stellarClaimableBalanceState{}, false, fmt.Errorf("stellar claimable balance state requires kvstore")
-	}
-	var state stellarClaimableBalanceState
-	found, err := s.kvstore.GetAny(s.claimableBalanceStateKey(balanceID), &state)
-	return state, found, err
-}
-
-func (s *StellarIndexer) deleteClaimableBalanceState(balanceID string) error {
-	if s.kvstore == nil {
-		return fmt.Errorf("stellar claimable balance state requires kvstore")
-	}
-	return s.kvstore.Delete(s.claimableBalanceStateKey(balanceID))
-}
-
-func (s *StellarIndexer) claimableBalanceStateKey(balanceID string) string {
-	return fmt.Sprintf("%s/%s/%s", stellarClaimableBalanceStateScope, strings.TrimSpace(s.config.NetworkId), strings.TrimSpace(balanceID))
-}
-
 func (s *StellarIndexer) isMonitoredAddress(address string) bool {
 	if s.pubkeyStore == nil {
 		return true
@@ -808,24 +726,6 @@ func findStellarEffect(effects []stellar.Effect, effectType string) *stellar.Eff
 		}
 	}
 	return nil
-}
-
-func stellarClaimableBalanceStateFromEffect(effect *stellar.Effect) (stellarClaimableBalanceState, bool) {
-	if effect == nil {
-		return stellarClaimableBalanceState{}, false
-	}
-
-	state := stellarClaimableBalanceState{
-		Asset:  strings.TrimSpace(effect.Asset),
-		Amount: strings.TrimSpace(effect.Amount),
-	}
-	if claimant := normalizeStellarAddress(effect.Account); claimant != "" {
-		state.Claimants = []string{claimant}
-	}
-	if state.Asset == "" || state.Amount == "" {
-		return stellarClaimableBalanceState{}, false
-	}
-	return state, true
 }
 
 func stellarTransferIndex(payment stellar.Payment, paymentIndex int) string {

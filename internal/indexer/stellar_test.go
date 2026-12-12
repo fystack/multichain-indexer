@@ -2,7 +2,6 @@ package indexer
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
@@ -14,8 +13,6 @@ import (
 	"github.com/fystack/multichain-indexer/pkg/common/constant"
 	"github.com/fystack/multichain-indexer/pkg/common/enum"
 	"github.com/fystack/multichain-indexer/pkg/common/types"
-	"github.com/fystack/multichain-indexer/pkg/infra"
-	"github.com/hashicorp/consul/api"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -102,7 +99,7 @@ func (m *mockStellarAPI) GetTransaction(_ context.Context, hash string) (*stella
 
 const stellarMainnetHorizon = "https://horizon.stellar.org"
 
-func newTestStellarLiveIndexer(t *testing.T, kvstore infra.KVStore) (*StellarIndexer, *stellar.Client) {
+func newTestStellarLiveIndexer(t *testing.T) (*StellarIndexer, *stellar.Client) {
 	t.Helper()
 
 	client := stellar.NewClient(stellarMainnetHorizon, nil, 30*time.Second, nil)
@@ -124,7 +121,6 @@ func newTestStellarLiveIndexer(t *testing.T, kvstore infra.KVStore) (*StellarInd
 		"stellar_mainnet",
 		config.ChainConfig{NetworkId: "stellar_mainnet", TwoWayIndexing: true},
 		failover,
-		kvstore,
 		nil,
 	), client
 }
@@ -154,89 +150,6 @@ func findStellarOperation(t *testing.T, operations []stellar.Operation, operatio
 	t.Fatalf("operation %s not found", operationID)
 	return stellar.Operation{}
 }
-
-type mockKVStore struct {
-	mu    sync.RWMutex
-	items map[string][]byte
-}
-
-func newMockKVStore() *mockKVStore {
-	return &mockKVStore{items: make(map[string][]byte)}
-}
-
-func (m *mockKVStore) GetName() string { return "mock" }
-
-func (m *mockKVStore) Set(k string, v string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.items[k] = []byte(v)
-	return nil
-}
-
-func (m *mockKVStore) Get(k string) (string, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	val, ok := m.items[k]
-	if !ok {
-		return "", nil
-	}
-	return string(val), nil
-}
-
-func (m *mockKVStore) GetWithOptions(k string, _ *api.QueryOptions) (string, error) {
-	return m.Get(k)
-}
-
-func (m *mockKVStore) SetAny(k string, v any) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.items[k] = data
-	return nil
-}
-
-func (m *mockKVStore) GetAny(k string, v any) (bool, error) {
-	m.mu.RLock()
-	data, ok := m.items[k]
-	m.mu.RUnlock()
-	if !ok {
-		return false, nil
-	}
-	return true, json.Unmarshal(data, v)
-}
-
-func (m *mockKVStore) List(prefix string) ([]*infra.KVPair, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	result := make([]*infra.KVPair, 0)
-	for key, value := range m.items {
-		if len(prefix) == 0 || key == prefix || (len(key) > len(prefix) && key[:len(prefix)] == prefix) {
-			result = append(result, &infra.KVPair{Key: key, Value: value})
-		}
-	}
-	return result, nil
-}
-
-func (m *mockKVStore) Delete(k string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.items, k)
-	return nil
-}
-
-func (m *mockKVStore) BatchSet(pairs []infra.KVPair) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, pair := range pairs {
-		m.items[pair.Key] = pair.Value
-	}
-	return nil
-}
-
-func (m *mockKVStore) Close() error { return nil }
 
 func TestStellarGetBlock_ParsesNativeAndIssuedPaymentsWithMemo(t *testing.T) {
 	t.Parallel()
@@ -366,7 +279,6 @@ func TestStellarGetBlock_ParsesNativeAndIssuedPaymentsWithMemo(t *testing.T) {
 		"stellar_mainnet",
 		config.ChainConfig{NetworkId: "stellar_mainnet"},
 		failover,
-		nil,
 		mockStellarPubkeyStore{addresses: map[string]struct{}{"GDEST": {}}},
 	)
 
@@ -420,7 +332,6 @@ func TestStellarConvertPayment_PathPaymentStoresSourceSideRouting(t *testing.T) 
 	idx := NewStellarIndexer(
 		"stellar_mainnet",
 		config.ChainConfig{NetworkId: "stellar_mainnet"},
-		nil,
 		nil,
 		mockStellarPubkeyStore{addresses: map[string]struct{}{"GDEST": {}}},
 	)
@@ -665,7 +576,6 @@ func TestStellarGetBlock_FetchesTransactionDetailsLazily(t *testing.T) {
 		"stellar_mainnet",
 		config.ChainConfig{NetworkId: "stellar_mainnet"},
 		failover,
-		newMockKVStore(),
 		mockStellarPubkeyStore{addresses: map[string]struct{}{
 			"GDEST":     {},
 			"GCLAIMANT": {},
@@ -678,11 +588,11 @@ func TestStellarGetBlock_FetchesTransactionDetailsLazily(t *testing.T) {
 	require.Len(t, block.Transactions, 3)
 
 	assert.Equal(t, 1, api.txCalls["tx-pay"])
-	assert.Equal(t, 1, api.txCalls["tx-create"])
+	assert.Zero(t, api.txCalls["tx-create"])
 	assert.Equal(t, 1, api.txCalls["tx-claim"])
-	assert.Equal(t, 1, api.txCalls["tx-clawback"])
+	assert.Zero(t, api.txCalls["tx-clawback"])
 	assert.Zero(t, api.txCalls["tx-ignored"])
-	assert.Equal(t, 1, api.effectCalls["op-create"])
+	assert.Zero(t, api.effectCalls["op-create"])
 	assert.Equal(t, 1, api.effectCalls["op-claim"])
 	assert.Zero(t, api.effectCalls["op-clawback"])
 
@@ -748,7 +658,6 @@ func TestStellarConvertPayment_RespectsTwoWayIndexing(t *testing.T) {
 		"stellar_mainnet",
 		config.ChainConfig{NetworkId: "stellar_mainnet"},
 		nil,
-		nil,
 		mockStellarPubkeyStore{addresses: map[string]struct{}{"GMONITORED": {}}},
 	)
 	_, ok := idx.convertPayment(payment, nil, 12, "ledger-hash", "payment-0", 1)
@@ -757,7 +666,6 @@ func TestStellarConvertPayment_RespectsTwoWayIndexing(t *testing.T) {
 	idx = NewStellarIndexer(
 		"stellar_mainnet",
 		config.ChainConfig{NetworkId: "stellar_mainnet", TwoWayIndexing: true},
-		nil,
 		nil,
 		mockStellarPubkeyStore{addresses: map[string]struct{}{"GMONITORED": {}}},
 	)
@@ -780,7 +688,6 @@ func TestStellarConvertPayment_CreateAccountUsesFunderAndStartingBalance(t *test
 	idx := NewStellarIndexer(
 		"stellar_testnet",
 		config.ChainConfig{NetworkId: "stellar_testnet"},
-		nil,
 		nil,
 		mockStellarPubkeyStore{addresses: map[string]struct{}{"GNEW": {}}},
 	)
@@ -811,7 +718,6 @@ func TestStellarConvertPayment_AccountMergeUsesIntoAndAmount(t *testing.T) {
 		"stellar_testnet",
 		config.ChainConfig{NetworkId: "stellar_testnet"},
 		nil,
-		nil,
 		mockStellarPubkeyStore{addresses: map[string]struct{}{"GDEST": {}}},
 	)
 
@@ -831,7 +737,6 @@ func TestStellarConvertOperation_ClawbackUsesBurnAddress(t *testing.T) {
 	idx := NewStellarIndexer(
 		"stellar_mainnet",
 		config.ChainConfig{NetworkId: "stellar_mainnet"},
-		nil,
 		nil,
 		mockStellarPubkeyStore{addresses: map[string]struct{}{"GHOLDER": {}}},
 	)
@@ -868,90 +773,155 @@ func TestStellarConvertOperation_ClawbackUsesBurnAddress(t *testing.T) {
 	assert.Equal(t, "clawback", subtype)
 }
 
-func TestStellarConvertOperation_CreateClaimableBalancePersistsState(t *testing.T) {
-	t.Parallel()
+func newClaimableTestIndexer(
+	t *testing.T,
+	cfg config.ChainConfig,
+	operations []stellar.Operation,
+	effects map[string][]stellar.Effect,
+	monitored ...string,
+) (*StellarIndexer, *mockStellarAPI) {
+	t.Helper()
 
-	kv := newMockKVStore()
-	idx := NewStellarIndexer(
-		"stellar_mainnet",
-		config.ChainConfig{NetworkId: "stellar_mainnet"},
-		nil,
-		kv,
-		mockStellarPubkeyStore{addresses: map[string]struct{}{"GCLAIM": {}}},
-	)
+	effectPages := make(map[string]map[string]*stellar.EffectsPage, len(effects))
+	for operationID, records := range effects {
+		page := &stellar.EffectsPage{}
+		page.Embedded.Records = records
+		effectPages[operationID] = map[string]*stellar.EffectsPage{"": page}
+	}
+	operationsPage := &stellar.OperationsPage{}
+	operationsPage.Embedded.Records = operations
 
-	tx, ok, err := idx.convertOperation(
-		stellar.Operation{
-			ID:                    "200",
-			PagingToken:           "200",
-			Type:                  "create_claimable_balance",
-			TransactionHash:       "tx-create-balance",
-			TransactionSuccessful: true,
-			SourceAccount:         "GFUNDER",
-			Asset:                 "USDC:GISSUER",
-			Amount:                "11.5000000",
-			Claimants:             []stellar.Claimant{{Destination: "GCLAIM"}},
-			CreatedAt:             "2026-03-18T10:00:00Z",
+	transactions := make(map[string]*stellar.Transaction, len(operations))
+	for _, operation := range operations {
+		transactions[operation.TransactionHash] = &stellar.Transaction{
+			Hash:       operation.TransactionHash,
+			Successful: true,
+			FeeCharged: "100",
+			Ledger:     30,
+			CreatedAt:  "2026-03-18T12:00:00Z",
+		}
+	}
+
+	api := &mockStellarAPI{
+		latest: 30,
+		ledgers: map[uint64]*stellar.Ledger{
+			30: {Hash: "LEDGER_30", PrevHash: "LEDGER_29", Sequence: 30, ClosedAt: "2026-03-18T12:00:00Z"},
 		},
-		[]stellar.Effect{
-			{Type: "claimable_balance_created", BalanceID: "balance-1"},
-		},
-		&stellar.Transaction{FeeCharged: "100"},
-		77,
-		"ledger-hash",
-		"200",
-		123,
-	)
-	require.NoError(t, err)
-	assert.False(t, ok)
-	assert.Empty(t, tx.FromAddress)
-	assert.Empty(t, tx.ToAddress)
+		operations:   map[uint64]map[string]*stellar.OperationsPage{30: {"": operationsPage}},
+		effects:      effectPages,
+		transactions: transactions,
+		txCalls:      map[string]int{},
+		effectCalls:  map[string]int{},
+	}
 
-	var state stellarClaimableBalanceState
-	found, err := kv.GetAny(idx.claimableBalanceStateKey("balance-1"), &state)
-	require.NoError(t, err)
-	require.True(t, found)
-	assert.Equal(t, "USDC:GISSUER", state.Asset)
-	assert.Equal(t, "11.5000000", state.Amount)
-	assert.Equal(t, "GFUNDER", state.SourceAccount)
-	assert.Equal(t, []string{"GCLAIM"}, state.Claimants)
+	failover := rpc.NewFailover[stellar.StellarAPI](nil)
+	require.NoError(t, failover.AddProvider(&rpc.Provider{
+		Name:       "stellar-test",
+		URL:        "https://stellar.test",
+		Network:    "stellar_mainnet",
+		ClientType: rpc.ClientTypeREST,
+		Client:     api,
+		State:      rpc.StateHealthy,
+	}))
+
+	addresses := make(map[string]struct{}, len(monitored))
+	for _, address := range monitored {
+		addresses[address] = struct{}{}
+	}
+	return NewStellarIndexer("stellar_mainnet", cfg, failover, mockStellarPubkeyStore{addresses: addresses}), api
 }
 
-func TestStellarConvertOperation_CreateClaimableBalanceEmitsSourceDebitWhenTwoWayIndexed(t *testing.T) {
+func stellarCreateClaimableOperation(id, source string, claimants ...string) stellar.Operation {
+	operation := stellar.Operation{
+		ID:                    id,
+		PagingToken:           id,
+		Type:                  "create_claimable_balance",
+		TransactionHash:       "tx-" + id,
+		TransactionSuccessful: true,
+		SourceAccount:         source,
+		Asset:                 "USDC:GISSUER",
+		Amount:                "11.5000000",
+	}
+	for _, claimant := range claimants {
+		operation.Claimants = append(operation.Claimants, stellar.Claimant{Destination: claimant})
+	}
+	return operation
+}
+
+func stellarClaimClaimableOperation(id, balanceID, claimant string) stellar.Operation {
+	return stellar.Operation{
+		ID:                    id,
+		PagingToken:           id,
+		Type:                  "claim_claimable_balance",
+		TransactionHash:       "tx-" + id,
+		TransactionSuccessful: true,
+		BalanceID:             balanceID,
+		Claimant:              claimant,
+	}
+}
+
+func stellarClaimedEffect(balanceID, claimant string) stellar.Effect {
+	return stellar.Effect{
+		Type:      "claimable_balance_claimed",
+		Account:   claimant,
+		BalanceID: balanceID,
+		Asset:     "USDC:GISSUER",
+		Amount:    "7.0000000",
+	}
+}
+
+func TestStellarGetBlock_CreateClaimableBalanceWithoutMonitoredSourceIsSkipped(t *testing.T) {
 	t.Parallel()
 
-	kv := newMockKVStore()
-	idx := NewStellarIndexer(
-		"stellar_mainnet",
+	tests := []struct {
+		name      string
+		twoWay    bool
+		monitored []string
+	}{
+		{name: "nothing monitored", twoWay: true},
+		{name: "only claimant monitored", twoWay: true, monitored: []string{"GCLAIM"}},
+		{name: "source monitored without two-way indexing", monitored: []string{"GFUNDER"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			operation := stellarCreateClaimableOperation("300", "GFUNDER", "GCLAIM")
+			idx, api := newClaimableTestIndexer(
+				t,
+				config.ChainConfig{NetworkId: "stellar_mainnet", TwoWayIndexing: tc.twoWay},
+				[]stellar.Operation{operation},
+				map[string][]stellar.Effect{"300": {{Type: "claimable_balance_created", BalanceID: "balance-1"}}},
+				tc.monitored...,
+			)
+
+			block, err := idx.GetBlock(context.Background(), 30)
+			require.NoError(t, err)
+			assert.Empty(t, block.Transactions)
+			assert.Zero(t, api.effectCalls["300"])
+			assert.Zero(t, api.txCalls["tx-300"])
+		})
+	}
+}
+
+func TestStellarGetBlock_CreateClaimableBalanceEmitsSourceDebitWhenTwoWayIndexed(t *testing.T) {
+	t.Parallel()
+
+	operation := stellarCreateClaimableOperation("301", "GFUNDER", "GCLAIM")
+	idx, _ := newClaimableTestIndexer(
+		t,
 		config.ChainConfig{NetworkId: "stellar_mainnet", TwoWayIndexing: true},
-		nil,
-		kv,
-		mockStellarPubkeyStore{addresses: map[string]struct{}{"GFUNDER": {}}},
+		[]stellar.Operation{operation},
+		map[string][]stellar.Effect{"301": {{Type: "claimable_balance_created", BalanceID: "balance-1"}}},
+		"GFUNDER",
 	)
 
-	tx, ok, err := idx.convertOperation(
-		stellar.Operation{
-			ID:                    "201",
-			PagingToken:           "201",
-			Type:                  "create_claimable_balance",
-			TransactionHash:       "tx-create-balance",
-			TransactionSuccessful: true,
-			SourceAccount:         "GFUNDER",
-			Asset:                 "USDC:GISSUER",
-			Amount:                "11.5000000",
-			Claimants:             []stellar.Claimant{{Destination: "GCLAIM"}},
-		},
-		[]stellar.Effect{
-			{Type: "claimable_balance_created", BalanceID: "balance-1"},
-		},
-		&stellar.Transaction{FeeCharged: "100"},
-		77,
-		"ledger-hash",
-		"201",
-		123,
-	)
+	block, err := idx.GetBlock(context.Background(), 30)
 	require.NoError(t, err)
-	require.True(t, ok)
+	require.Len(t, block.Transactions, 1)
+
+	tx := block.Transactions[0]
 	assert.Equal(t, "GFUNDER", tx.FromAddress)
 	assert.Empty(t, tx.ToAddress)
 	assert.Equal(t, "GISSUER:USDC", tx.AssetAddress)
@@ -961,98 +931,118 @@ func TestStellarConvertOperation_CreateClaimableBalanceEmitsSourceDebitWhenTwoWa
 	assert.Equal(t, "balance-1", tx.GetMetadataString(types.MetadataKeyClaimableID))
 }
 
-func TestStellarConvertOperation_ClaimClaimableBalanceConsumesState(t *testing.T) {
+func TestStellarGetBlock_ClaimClaimableBalanceUsesEffectData(t *testing.T) {
 	t.Parallel()
 
-	kv := newMockKVStore()
-	idx := NewStellarIndexer(
-		"stellar_mainnet",
+	operation := stellarClaimClaimableOperation("302", "balance-2", "GCLAIM")
+	idx, _ := newClaimableTestIndexer(
+		t,
 		config.ChainConfig{NetworkId: "stellar_mainnet"},
-		nil,
-		kv,
-		mockStellarPubkeyStore{addresses: map[string]struct{}{"GCLAIM": {}}},
+		[]stellar.Operation{operation},
+		map[string][]stellar.Effect{"302": {stellarClaimedEffect("balance-2", "GCLAIM")}},
+		"GCLAIM",
 	)
-	require.NoError(t, idx.saveClaimableBalanceState("balance-2", stellarClaimableBalanceState{
-		Asset:         "USDC:GISSUER",
-		Amount:        "7.0000000",
-		SourceAccount: "GFUNDER",
-		Claimants:     []string{"GCLAIM"},
-	}))
 
-	tx, ok, err := idx.convertOperation(
-		stellar.Operation{
-			ID:                    "201",
-			PagingToken:           "201",
-			Type:                  "claim_claimable_balance",
-			TransactionHash:       "tx-claim-balance",
-			TransactionSuccessful: true,
-			BalanceID:             "balance-2",
-			Claimant:              "GCLAIM",
-		},
-		nil,
-		&stellar.Transaction{FeeCharged: "100"},
-		78,
-		"ledger-hash",
-		"201",
-		123,
-	)
+	block, err := idx.GetBlock(context.Background(), 30)
 	require.NoError(t, err)
-	require.True(t, ok)
+	require.Len(t, block.Transactions, 1)
+
+	tx := block.Transactions[0]
 	assert.Empty(t, tx.FromAddress)
 	assert.Equal(t, "GCLAIM", tx.ToAddress)
 	assert.Equal(t, "GISSUER:USDC", tx.AssetAddress)
 	assert.Equal(t, "7.0000000", tx.Amount)
 	assert.Equal(t, constant.TxTypeTokenTransfer, tx.Type)
-
-	var state stellarClaimableBalanceState
-	found, err := kv.GetAny(idx.claimableBalanceStateKey("balance-2"), &state)
-	require.NoError(t, err)
-	assert.False(t, found)
+	assert.Equal(t, "claim_claimable_balance", tx.GetMetadataString(types.MetadataKeySubtype))
+	assert.Equal(t, "balance-2", tx.GetMetadataString(types.MetadataKeyClaimableID))
 }
 
-func TestStellarConvertOperation_ClawbackClaimableBalanceConsumesState(t *testing.T) {
+func TestStellarGetBlock_ClaimByUnmonitoredClaimantIsSkipped(t *testing.T) {
 	t.Parallel()
 
-	kv := newMockKVStore()
-	idx := NewStellarIndexer(
-		"stellar_mainnet",
+	operation := stellarClaimClaimableOperation("303", "balance-2", "GOTHER")
+	idx, api := newClaimableTestIndexer(
+		t,
+		config.ChainConfig{NetworkId: "stellar_mainnet", TwoWayIndexing: true},
+		[]stellar.Operation{operation},
+		map[string][]stellar.Effect{"303": {stellarClaimedEffect("balance-2", "GOTHER")}},
+		"GCLAIM",
+	)
+
+	block, err := idx.GetBlock(context.Background(), 30)
+	require.NoError(t, err)
+	assert.Empty(t, block.Transactions)
+	assert.Zero(t, api.effectCalls["303"])
+	assert.Zero(t, api.txCalls["tx-303"])
+}
+
+func TestStellarGetBlock_ClaimWithoutClaimedEffectIsSkipped(t *testing.T) {
+	t.Parallel()
+
+	operation := stellarClaimClaimableOperation("304", "balance-2", "GCLAIM")
+	idx, _ := newClaimableTestIndexer(
+		t,
 		config.ChainConfig{NetworkId: "stellar_mainnet"},
+		[]stellar.Operation{operation},
 		nil,
-		kv,
-		mockStellarPubkeyStore{addresses: map[string]struct{}{"GCLAIM": {}}},
+		"GCLAIM",
 	)
-	require.NoError(t, idx.saveClaimableBalanceState("balance-3", stellarClaimableBalanceState{
-		Asset:         "USDC:GISSUER",
-		Amount:        "3.5000000",
-		SourceAccount: "GFUNDER",
-		Claimants:     []string{"GCLAIM"},
-	}))
 
-	tx, ok, err := idx.convertOperation(
-		stellar.Operation{
-			ID:                    "202",
-			PagingToken:           "202",
-			Type:                  "clawback_claimable_balance",
-			TransactionHash:       "tx-clawback-balance",
-			TransactionSuccessful: true,
-			BalanceID:             "balance-3",
+	block, err := idx.GetBlock(context.Background(), 30)
+	require.NoError(t, err)
+	assert.Empty(t, block.Transactions)
+}
+
+func TestStellarGetBlock_ClawbackClaimableBalanceIsIgnored(t *testing.T) {
+	t.Parallel()
+
+	operation := stellar.Operation{
+		ID:                    "305",
+		PagingToken:           "305",
+		Type:                  "clawback_claimable_balance",
+		TransactionHash:       "tx-305",
+		TransactionSuccessful: true,
+		BalanceID:             "balance-3",
+	}
+	idx, api := newClaimableTestIndexer(
+		t,
+		config.ChainConfig{NetworkId: "stellar_mainnet", TwoWayIndexing: true},
+		[]stellar.Operation{operation},
+		nil,
+		"GCLAIM",
+	)
+
+	block, err := idx.GetBlock(context.Background(), 30)
+	require.NoError(t, err)
+	assert.Empty(t, block.Transactions)
+	assert.Zero(t, api.txCalls["tx-305"])
+}
+
+func TestStellarGetBlock_RescanOfClaimableBalancesIsIdempotent(t *testing.T) {
+	t.Parallel()
+
+	operations := []stellar.Operation{
+		stellarCreateClaimableOperation("306", "GFUNDER", "GCLAIM"),
+		stellarClaimClaimableOperation("307", "balance-4", "GCLAIM"),
+	}
+	idx, _ := newClaimableTestIndexer(
+		t,
+		config.ChainConfig{NetworkId: "stellar_mainnet", TwoWayIndexing: true},
+		operations,
+		map[string][]stellar.Effect{
+			"306": {{Type: "claimable_balance_created", BalanceID: "balance-1"}},
+			"307": {stellarClaimedEffect("balance-4", "GCLAIM")},
 		},
-		nil,
-		&stellar.Transaction{FeeCharged: "100"},
-		79,
-		"ledger-hash",
-		"202",
-		123,
+		"GFUNDER", "GCLAIM",
 	)
-	require.NoError(t, err)
-	assert.False(t, ok)
-	assert.Empty(t, tx.FromAddress)
-	assert.Empty(t, tx.ToAddress)
 
-	var state stellarClaimableBalanceState
-	found, err := kv.GetAny(idx.claimableBalanceStateKey("balance-3"), &state)
+	first, err := idx.GetBlock(context.Background(), 30)
 	require.NoError(t, err)
-	assert.False(t, found)
+	second, err := idx.GetBlock(context.Background(), 30)
+	require.NoError(t, err)
+
+	require.Len(t, first.Transactions, 2)
+	assert.Equal(t, first.Transactions, second.Transactions)
 }
 
 func TestStellarMainnetFetchAndParseTransactions(t *testing.T) {
@@ -1071,7 +1061,6 @@ func TestStellarMainnetFetchAndParseTransactions(t *testing.T) {
 		wantTo        string
 		wantAmount    string
 		wantMetadata  map[string]string
-		beforeConvert func(t *testing.T, idx *StellarIndexer, operation stellar.Operation, effects []stellar.Effect)
 		verify        func(t *testing.T, tx types.Transaction, idx *StellarIndexer, payment *stellar.Payment, operation *stellar.Operation, effects []stellar.Effect)
 	}
 
@@ -1157,17 +1146,9 @@ func TestStellarMainnetFetchAndParseTransactions(t *testing.T) {
 				types.MetadataKeySubtype:     "create_claimable_balance",
 				types.MetadataKeyClaimableID: "000000009289e60febbca7863b48b8cf4d68b514d779ef13d1078b2fcd6d9371b0c3647a",
 			},
-			verify: func(t *testing.T, tx types.Transaction, idx *StellarIndexer, _ *stellar.Payment, operation *stellar.Operation, _ []stellar.Effect) {
+			verify: func(t *testing.T, tx types.Transaction, _ *StellarIndexer, _ *stellar.Payment, operation *stellar.Operation, _ []stellar.Effect) {
 				require.NotNil(t, operation)
 				assert.Equal(t, "GBZH36ATUXJZKFRMQTAAW42MWNM34SOA4N6E7DQ62V3G5NVITC3QOVRL:OVRL", tx.AssetAddress)
-
-				state, found, err := idx.loadClaimableBalanceState("000000009289e60febbca7863b48b8cf4d68b514d779ef13d1078b2fcd6d9371b0c3647a")
-				require.NoError(t, err)
-				require.True(t, found)
-				assert.Equal(t, operation.Asset, state.Asset)
-				assert.Equal(t, operation.Amount, state.Amount)
-				assert.Equal(t, operation.SourceAccount, state.SourceAccount)
-				assert.Equal(t, stellarClaimantAddresses(operation.Claimants), state.Claimants)
 			},
 		},
 		{
@@ -1183,25 +1164,11 @@ func TestStellarMainnetFetchAndParseTransactions(t *testing.T) {
 				types.MetadataKeySubtype:     "claim_claimable_balance",
 				types.MetadataKeyClaimableID: "0000000022b1a16b0a8d5aa67f932dc7a4f28f0ae44b7b270af4fce16a02362eea7e3897",
 			},
-			beforeConvert: func(t *testing.T, idx *StellarIndexer, operation stellar.Operation, effects []stellar.Effect) {
-				effect := findStellarEffect(effects, "claimable_balance_claimed")
-				require.NotNil(t, effect)
-				require.NoError(t, idx.saveClaimableBalanceState("0000000022b1a16b0a8d5aa67f932dc7a4f28f0ae44b7b270af4fce16a02362eea7e3897", stellarClaimableBalanceState{
-					Asset:         effect.Asset,
-					Amount:        effect.Amount,
-					SourceAccount: operation.Claimant,
-					Claimants:     []string{operation.Claimant},
-				}))
-			},
-			verify: func(t *testing.T, tx types.Transaction, idx *StellarIndexer, _ *stellar.Payment, _ *stellar.Operation, effects []stellar.Effect) {
+			verify: func(t *testing.T, tx types.Transaction, _ *StellarIndexer, _ *stellar.Payment, _ *stellar.Operation, effects []stellar.Effect) {
 				effect := findStellarEffect(effects, "claimable_balance_claimed")
 				require.NotNil(t, effect)
 				assert.Equal(t, effect.Amount, tx.Amount)
 				assert.Equal(t, "GBZH36ATUXJZKFRMQTAAW42MWNM34SOA4N6E7DQ62V3G5NVITC3QOVRL:OVRL", tx.AssetAddress)
-
-				_, found, err := idx.loadClaimableBalanceState("0000000022b1a16b0a8d5aa67f932dc7a4f28f0ae44b7b270af4fce16a02362eea7e3897")
-				require.NoError(t, err)
-				assert.False(t, found)
 			},
 		},
 	}
@@ -1227,8 +1194,7 @@ func TestStellarMainnetFetchAndParseTransactions(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 
-			kvstore := newMockKVStore()
-			idx, client := newTestStellarLiveIndexer(t, kvstore)
+			idx, client := newTestStellarLiveIndexer(t)
 
 			txDetail, err := client.GetTransaction(ctx, tc.txHash)
 			require.NoError(t, err, "should fetch real mainnet transaction %s", tc.txHash)
@@ -1266,10 +1232,6 @@ func TestStellarMainnetFetchAndParseTransactions(t *testing.T) {
 
 				effects, err = fetchStellarOperationEffects(ctx, client, tc.operationID)
 				require.NoError(t, err)
-
-				if tc.beforeConvert != nil {
-					tc.beforeConvert(t, idx, op, effects)
-				}
 
 				tx, ok, err = idx.convertOperation(op, effects, txDetail, ledger.Sequence, ledger.Hash, tc.transferIndex, ledgerTimestamp)
 				require.NoError(t, err)
@@ -1312,7 +1274,7 @@ func TestStellarMainnetBatchPaymentProducesMultipleTransactions(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	idx, client := newTestStellarLiveIndexer(t, newMockKVStore())
+	idx, client := newTestStellarLiveIndexer(t)
 
 	txDetail, err := client.GetTransaction(ctx, batchTxHash)
 	require.NoError(t, err)
@@ -1366,7 +1328,6 @@ func TestStellarConvertPayment_MuxedDestinationIDBecomesMemo(t *testing.T) {
 	idx := NewStellarIndexer(
 		"stellar_testnet",
 		config.ChainConfig{NetworkId: "stellar_testnet"},
-		nil,
 		nil,
 		mockStellarPubkeyStore{addresses: map[string]struct{}{"GDEST": {}}},
 	)
