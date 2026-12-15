@@ -550,7 +550,6 @@ func buildStellarIndexer(
 	chainName string,
 	chainCfg config.ChainConfig,
 	mode WorkerMode,
-	kvstore infra.KVStore,
 	pubkeyStore pubkeystore.Store,
 ) indexer.Indexer {
 	failover := rpc.NewFailover[stellar.StellarAPI](nil)
@@ -585,7 +584,7 @@ func buildStellarIndexer(
 		})
 	}
 
-	return indexer.NewStellarIndexer(chainName, chainCfg, failover, kvstore, pubkeyStore)
+	return indexer.NewStellarIndexer(chainName, chainCfg, failover, pubkeyStore)
 }
 
 func preloadTONJettonWallets(
@@ -914,7 +913,7 @@ func CreateManagerWithWorkers(
 		case enum.NetworkTypeXRP:
 			idxr = buildXRPIndexer(chainName, chainCfg, ModeRegular, pubkeyStore)
 		case enum.NetworkTypeStellar:
-			idxr = buildStellarIndexer(chainName, chainCfg, ModeRegular, kvstore, pubkeyStore)
+			idxr = buildStellarIndexer(chainName, chainCfg, ModeRegular, pubkeyStore)
 		default:
 			logger.Fatal("Unsupported network type", "chain", chainName, "type", chainCfg.Type)
 		}
