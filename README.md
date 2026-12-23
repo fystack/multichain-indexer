@@ -408,7 +408,7 @@ Each message published to NATS contains a single transaction serialized as JSON.
 ```json
 {
   "txHash": "0x8a5c1b3e9f2d4a6b7c0e1f3d5a7b9c2e4f6a8d0b3c5e7f9a1b3d5f7a9c1e3f",
-  "networkId": "ethereum_mainnet",
+  "networkId": "ETHEREUM_MAINNET",
   "blockNumber": 21500150,
   "fromAddress": "0x742d35Cc6634C0532925a3b844Bc9e7595f2bD18",
   "toAddress": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
@@ -425,7 +425,7 @@ Each message published to NATS contains a single transaction serialized as JSON.
 ```json
 {
   "txHash": "0x1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b",
-  "networkId": "ethereum_mainnet",
+  "networkId": "ETHEREUM_MAINNET",
   "blockNumber": 21500200,
   "fromAddress": "0xA1b2C3d4E5f6789abcdef0123456789ABCDEF01",
   "toAddress": "0xF1e2D3c4B5a6978654321fedcba9876543210FED",
@@ -442,7 +442,7 @@ Each message published to NATS contains a single transaction serialized as JSON.
 ```json
 {
   "txHash": "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2",
-  "networkId": "tron_mainnet",
+  "networkId": "TRON_MAINNET",
   "blockNumber": 75144300,
   "fromAddress": "TJYeasTPa3GwE8Rrk2DLJ9RVmPEBsXcZnH",
   "toAddress": "TVj35JkE8NNohMGjhYhD47Rk3KLBQvSfbx",
@@ -459,7 +459,7 @@ Each message published to NATS contains a single transaction serialized as JSON.
 ```json
 {
   "txHash": "5KtPn1LGuxhFiwjxErkxTb5dTmJmx8bLmQrXUpwZhfJzNFyRHNLFpA8yrJcdminZ",
-  "networkId": "solana_mainnet",
+  "networkId": "SOL_MAINNET",
   "blockNumber": 312000500,
   "fromAddress": "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
   "toAddress": "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU",
@@ -493,7 +493,7 @@ Each message published to NATS contains a single transaction serialized as JSON.
 ```json
 {
   "txHash": "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2",
-  "networkId": "bitcoin_mainnet",
+  "networkId": "BTC_MAINNET",
   "blockNumber": 850100,
   "fromAddress": "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
   "toAddress": "bc1q9h5yjqka3g4fs3pwfmwqf5ye9h6ynxz0s7ywyx",
@@ -510,7 +510,7 @@ Each message published to NATS contains a single transaction serialized as JSON.
 | Field | Description |
 | --- | --- |
 | `txHash` | Transaction hash |
-| `networkId` | Chain identifier matching config name |
+| `networkId` | The chain's `network_id` from the config |
 | `blockNumber` | Block height (0 for mempool) |
 | `fromAddress` | Sender address |
 | `toAddress` | Recipient address |
