@@ -26,9 +26,13 @@ defaults:
     batch_size: 100 # default batch size when fetching
     concurrency: 3 # number of concurrent workers
 
+# network_id is published as networkId in every event. With Fystack Apex, set it to the
+# network's internal code or UUID in Apex. Older Apex versions accept only the UUID.
+# internal_code is the storage key for block progress. Do not rename it on a running
+# deployment: the chain cold-starts and can miss the blocks in between.
 chains:
   tron_mainnet:
-    network_id: "tron_mainnet"
+    network_id: "TRON_MAINNET"
     internal_code: "TRON_MAINNET"
     type: "tron"
     start_block: 75144237
@@ -53,8 +57,8 @@ chains:
 
   ethereum_mainnet:
     enabled: true # example override: this chain starts even when defaults.enabled is false
-    network_id: "ethereum_mainnet"
-    internal_code: "ETH_MAINNET"
+    network_id: "ETHEREUM_MAINNET"
+    internal_code: "ETHEREUM_MAINNET"
     type: "evm"
     start_block: 23080871
     poll_interval: "3s" # faster polling for Ethereum
@@ -88,8 +92,8 @@ chains:
       #   backup: true  # only used while every non-backup node is blacklisted
 
   bnb_mainnet:
-    network_id: "bnb_mainnet"
-    internal_code: "BNB_MAINNET"
+    network_id: "BSC_MAINNET"
+    internal_code: "BSC_MAINNET"
     type: "evm"
     start_block: 59040717
     reorg_rollback_window: 30 # custom rollback depth for BNB
@@ -121,7 +125,7 @@ chains:
       - url: "https://conflux-espace-testnet.public.blastapi.io"
 
   bitcoin_testnet:
-    network_id: "bitcoin_testnet"
+    network_id: "BTC_TESTNET"
     internal_code: "BTC_TESTNET"
     type: "btc"
     start_block: 4440000 # recent testnet block
@@ -143,7 +147,7 @@ chains:
       concurrency: 1 # No parallel fetching needed
 
   bitcoin_mainnet:
-    network_id: "bitcoin_mainnet"
+    network_id: "BTC_MAINNET"
     internal_code: "BTC_MAINNET"
     type: "btc"
     start_block: 850000
@@ -165,7 +169,7 @@ chains:
       concurrency: 1
 
   solana_mainnet:
-    network_id: "solana"
+    network_id: "SOL_MAINNET"
     internal_code: "SOL_MAINNET"
     type: "sol"
     start_block: 0
@@ -191,7 +195,7 @@ chains:
       parallel: true
 
   solana_devnet:
-    network_id: "solana_devnet"
+    network_id: "SOL_DEVNET"
     internal_code: "SOL_DEVNET"
     type: "sol"
     start_block: 0
@@ -402,7 +406,7 @@ chains:
       parallel: true
 
   stellar_mainnet:
-    network_id: "stellar_mainnet"
+    network_id: "STELLAR_MAINNET"
     internal_code: "STELLAR_MAINNET"
     type: "stellar"
     start_block: 0
@@ -422,7 +426,7 @@ chains:
       parallel: true
 
   stellar_testnet:
-    network_id: "stellar_testnet"
+    network_id: "STELLAR_TESTNET"
     internal_code: "STELLAR_TESTNET"
     type: "stellar"
     start_block: 0
