@@ -21,6 +21,7 @@ type Transaction struct {
 	Holder          string      `json:"Holder,omitempty"`
 	TransactionType string      `json:"TransactionType"`
 	Fee             string      `json:"Fee"`
+	Flags           uint32      `json:"Flags,omitempty"`
 	Date            *int64      `json:"date,omitempty"`
 	LedgerIndex     json.Number `json:"ledger_index"`
 	Amount          any         `json:"Amount"`

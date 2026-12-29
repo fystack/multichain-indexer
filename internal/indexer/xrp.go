@@ -21,6 +21,9 @@ import (
 const (
 	xrpEpochOffset = 946684800
 	xrpBurnAddress = "xrp:burn"
+
+	xrpHexCurrencyLength = 40
+	xrpPartialPayment    = uint32(0x00020000)
 )
 
 type XRPIndexer struct {
@@ -277,11 +280,15 @@ func classifyXRPError(err error) ErrorType {
 	}
 }
 
-func deliveredAmount(meta *xrp.Meta, fallback any) any {
-	if meta == nil || meta.DeliveredAmount == nil {
-		return fallback
+// paymentAmount never falls back to Amount for a partial payment, which can deliver far less.
+func paymentAmount(tx xrp.Transaction, meta *xrp.Meta) any {
+	if meta != nil && meta.DeliveredAmount != nil {
+		return meta.DeliveredAmount
 	}
-	return meta.DeliveredAmount
+	if tx.Flags&xrpPartialPayment != 0 {
+		return nil
+	}
+	return tx.Amount
 }
 
 func (x *XRPIndexer) convertPaymentTransaction(
@@ -301,9 +308,16 @@ func (x *XRPIndexer) convertPaymentTransaction(
 		return types.Transaction{}, false
 	}
 
-	amount, txType, assetAddress, ok := parseXRPAmount(deliveredAmount(meta, tx.Amount))
+	amount, txType, assetAddress, ok := parseXRPAmount(paymentAmount(tx, meta))
 	if !ok {
 		return types.Transaction{}, false
+	}
+
+	// A sender may name the recipient as issuer, meaning any issuer it trusts; the balances show the real one.
+	if strings.HasPrefix(assetAddress, normalizeXRPAddress(to)+":") {
+		if receivedAmount, receivedAsset, ok := xrpReceivedIssuedAmount(meta, to); ok {
+			amount, assetAddress = receivedAmount, receivedAsset
+		}
 	}
 
 	result := x.newBaseTransaction(tx, ledgerIndex, blockHash, txIndex, ledgerTimestamp)
@@ -584,6 +598,22 @@ func xrpSourceXRPAmount(meta *xrp.Meta, account string, fee string) (string, boo
 }
 
 func xrpSourceIssuedAmount(meta *xrp.Meta, account string) (string, string, bool) {
+	return xrpLargestIssuedChange(meta, account, func(previousHeld, finalHeld decimal.Decimal) decimal.Decimal {
+		return previousHeld.Sub(finalHeld)
+	})
+}
+
+func xrpReceivedIssuedAmount(meta *xrp.Meta, account string) (string, string, bool) {
+	return xrpLargestIssuedChange(meta, account, func(previousHeld, finalHeld decimal.Decimal) decimal.Decimal {
+		return finalHeld.Sub(previousHeld)
+	})
+}
+
+func xrpLargestIssuedChange(
+	meta *xrp.Meta,
+	account string,
+	change func(previousHeld, finalHeld decimal.Decimal) decimal.Decimal,
+) (string, string, bool) {
 	account = normalizeXRPAddress(account)
 	if meta == nil || account == "" {
 		return "", "", false
@@ -633,8 +663,8 @@ func xrpSourceIssuedAmount(meta *xrp.Meta, account string) (string, string, bool
 				}
 			}
 
-			spent := previousHeld.Sub(finalHeld)
-			if spent.Cmp(decimal.Zero) <= 0 {
+			changed := change(previousHeld, finalHeld)
+			if changed.Cmp(decimal.Zero) <= 0 {
 				continue
 			}
 
@@ -642,7 +672,7 @@ func xrpSourceIssuedAmount(meta *xrp.Meta, account string) (string, string, bool
 			if assetAddress == "" {
 				continue
 			}
-			amountByAsset[assetAddress] = amountByAsset[assetAddress].Add(spent)
+			amountByAsset[assetAddress] = amountByAsset[assetAddress].Add(changed)
 		}
 	}
 
@@ -867,6 +897,9 @@ func ledgerNodeFields(node *xrp.LedgerNode) *xrp.LedgerFields {
 func parseXRPAmount(raw any) (amount string, txType constant.TxType, assetAddress string, ok bool) {
 	switch value := raw.(type) {
 	case string:
+		if _, ok := parseXRPNumericDecimal(value); !ok {
+			return "", "", "", false
+		}
 		return dropsToXRP(value).String(), constant.TxTypeNativeTransfer, "", true
 	case map[string]any:
 		var parsed xrp.IssuedCurrencyAmount
@@ -928,7 +961,16 @@ func parseXRPIssuedAmount(raw any) (xrp.IssuedCurrencyAmount, bool) {
 }
 
 func formatXRPIssuedCurrency(issuer string, currency string) string {
-	return normalizeXRPAddress(issuer) + ":" + strings.ToUpper(strings.TrimSpace(currency))
+	return normalizeXRPAddress(issuer) + ":" + normalizeXRPCurrency(currency)
+}
+
+// normalizeXRPCurrency uppercases hex codes only: three-letter codes are case-sensitive on the ledger.
+func normalizeXRPCurrency(currency string) string {
+	currency = strings.TrimSpace(currency)
+	if len(currency) == xrpHexCurrencyLength {
+		return strings.ToUpper(currency)
+	}
+	return currency
 }
 
 func dropsToXRP(drops string) decimal.Decimal {
