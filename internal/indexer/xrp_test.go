@@ -204,6 +204,53 @@ func TestXRPConvertLedger_ParsesNativeAndIssuedPayments(t *testing.T) {
 	assert.Equal(t, "1", tokenTx.TransferIndex)
 }
 
+func TestFormatXRPIssuedCurrency_UppercasesHexCodesOnly(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, "rIssuer:usd", formatXRPIssuedCurrency("rIssuer", "usd"))
+	assert.Equal(t, "rIssuer:USD", formatXRPIssuedCurrency("rIssuer", "USD"))
+	assert.Equal(t,
+		"rIssuer:524C555344000000000000000000000000000000",
+		formatXRPIssuedCurrency("rIssuer", "524c555344000000000000000000000000000000"))
+}
+
+func TestXRPConvertPaymentTransaction_PartialPayment(t *testing.T) {
+	t.Parallel()
+
+	idx := NewXRPIndexer("xrp_mainnet", config.ChainConfig{NetworkId: "xrp_mainnet"}, nil,
+		mockXRPPubkeyStore{addresses: map[string]struct{}{"rDest": {}}})
+	issued := func(value string) map[string]any {
+		return map[string]any{"currency": "USD", "issuer": "rIssuer", "value": value}
+	}
+	tests := []struct {
+		name      string
+		flags     uint32
+		amount    any
+		delivered any
+		want      string
+	}{
+		{"credits what was delivered, not what was asked", xrpPartialPayment, issued("1000000"), issued("0.01"), "0.01"},
+		{"is dropped when the delivered amount is missing", xrpPartialPayment, issued("1000000"), nil, ""},
+		{"is dropped when the delivered amount is unavailable", xrpPartialPayment, "1000000", "unavailable", ""},
+		{"full payment without a delivered amount uses Amount", 0, issued("5"), nil, "5"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tx, ok := idx.convertPaymentTransaction(
+				xrp.Transaction{
+					Hash: "TX", Account: "rSender", Destination: "rDest", TransactionType: "Payment",
+					Fee: "12", Flags: tt.flags, Amount: tt.amount,
+				},
+				&xrp.Meta{TransactionResult: "tesSUCCESS", DeliveredAmount: tt.delivered},
+				105, "LEDGER_HASH", 0, 0,
+			)
+			assert.Equal(t, tt.want != "", ok)
+			assert.Equal(t, tt.want, tx.Amount)
+		})
+	}
+}
+
 func TestXRPConvertPaymentTransaction_StoresSourceSideRoutingForPathPayment(t *testing.T) {
 	t.Parallel()
 
