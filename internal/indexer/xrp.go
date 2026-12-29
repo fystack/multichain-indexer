@@ -313,6 +313,13 @@ func (x *XRPIndexer) convertPaymentTransaction(
 		return types.Transaction{}, false
 	}
 
+	// A sender may name the recipient as issuer, meaning any issuer it trusts; the balances show the real one.
+	if strings.HasPrefix(assetAddress, normalizeXRPAddress(to)+":") {
+		if receivedAmount, receivedAsset, ok := xrpReceivedIssuedAmount(meta, to); ok {
+			amount, assetAddress = receivedAmount, receivedAsset
+		}
+	}
+
 	result := x.newBaseTransaction(tx, ledgerIndex, blockHash, txIndex, ledgerTimestamp)
 	result.FromAddress = normalizeXRPAddress(from)
 	result.ToAddress = normalizeXRPAddress(to)
@@ -591,6 +598,22 @@ func xrpSourceXRPAmount(meta *xrp.Meta, account string, fee string) (string, boo
 }
 
 func xrpSourceIssuedAmount(meta *xrp.Meta, account string) (string, string, bool) {
+	return xrpLargestIssuedChange(meta, account, func(previousHeld, finalHeld decimal.Decimal) decimal.Decimal {
+		return previousHeld.Sub(finalHeld)
+	})
+}
+
+func xrpReceivedIssuedAmount(meta *xrp.Meta, account string) (string, string, bool) {
+	return xrpLargestIssuedChange(meta, account, func(previousHeld, finalHeld decimal.Decimal) decimal.Decimal {
+		return finalHeld.Sub(previousHeld)
+	})
+}
+
+func xrpLargestIssuedChange(
+	meta *xrp.Meta,
+	account string,
+	change func(previousHeld, finalHeld decimal.Decimal) decimal.Decimal,
+) (string, string, bool) {
 	account = normalizeXRPAddress(account)
 	if meta == nil || account == "" {
 		return "", "", false
@@ -640,8 +663,8 @@ func xrpSourceIssuedAmount(meta *xrp.Meta, account string) (string, string, bool
 				}
 			}
 
-			spent := previousHeld.Sub(finalHeld)
-			if spent.Cmp(decimal.Zero) <= 0 {
+			changed := change(previousHeld, finalHeld)
+			if changed.Cmp(decimal.Zero) <= 0 {
 				continue
 			}
 
@@ -649,7 +672,7 @@ func xrpSourceIssuedAmount(meta *xrp.Meta, account string) (string, string, bool
 			if assetAddress == "" {
 				continue
 			}
-			amountByAsset[assetAddress] = amountByAsset[assetAddress].Add(spent)
+			amountByAsset[assetAddress] = amountByAsset[assetAddress].Add(changed)
 		}
 	}
 

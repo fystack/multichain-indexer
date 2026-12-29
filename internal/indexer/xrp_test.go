@@ -251,6 +251,49 @@ func TestXRPConvertPaymentTransaction_PartialPayment(t *testing.T) {
 	}
 }
 
+func TestXRPConvertPaymentTransaction_RecipientNamedAsIssuer(t *testing.T) {
+	t.Parallel()
+
+	side := func(issuer, value string) map[string]any {
+		return map[string]any{"currency": "USD", "issuer": issuer, "value": value}
+	}
+	line := func(low, high, previous, final string) xrp.Node {
+		return xrp.Node{ModifiedNode: &xrp.LedgerNode{
+			LedgerEntryType: "RippleState",
+			FinalFields:     &xrp.LedgerFields{Balance: side("", final), LowLimit: side(low, "0"), HighLimit: side(high, "0")},
+			PreviousFields:  &xrp.LedgerFields{Balance: side("", previous)},
+		}}
+	}
+	senderLine := line("rIssuer", "rSender", "-1000", "-997")
+	tests := []struct {
+		name  string
+		nodes []xrp.Node
+		want  string
+	}{
+		{"recipient on the low side", []xrp.Node{senderLine, line("rDest", "rIssuer", "100", "103")}, "rIssuer:USD"},
+		{"recipient on the high side", []xrp.Node{senderLine, line("rIssuer", "rDest", "-100", "-103")}, "rIssuer:USD"},
+		{"recipient really is the issuer", []xrp.Node{line("rDest", "rSender", "-1000", "-997")}, "rDest:USD"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			idx := NewXRPIndexer("xrp_mainnet", config.ChainConfig{NetworkId: "xrp_mainnet"}, nil,
+				mockXRPPubkeyStore{addresses: map[string]struct{}{"rDest": {}}})
+			tx, ok := idx.convertPaymentTransaction(
+				xrp.Transaction{
+					Hash: "TX", Account: "rSender", Destination: "rDest", TransactionType: "Payment",
+					Fee: "12", Amount: side("rDest", "3"),
+				},
+				&xrp.Meta{TransactionResult: "tesSUCCESS", DeliveredAmount: side("rDest", "3"), AffectedNodes: tt.nodes},
+				105, "LEDGER_HASH", 0, 0,
+			)
+			require.True(t, ok)
+			assert.Equal(t, tt.want, tx.AssetAddress)
+			assert.Equal(t, "3", tx.Amount)
+		})
+	}
+}
+
 func TestXRPConvertPaymentTransaction_StoresSourceSideRoutingForPathPayment(t *testing.T) {
 	t.Parallel()
 
