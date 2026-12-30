@@ -645,6 +645,15 @@ func TestCosmosConvertBlock_ParsesRecvPacketTransfer(t *testing.T) {
 						},
 					},
 					{
+						Type: "transfer",
+						Attributes: []cosmos.EventAttribute{
+							{Key: "sender", Value: "osmo1transfermodule"},
+							{Key: "recipient", Value: "osmo1receiver"},
+							{Key: "amount", Value: "250000ibc/498A0751C798A0D9A389AA3691123DADA57DAA4FE165D5C75894505B876BA6E4"},
+							{Key: "msg_index", Value: "0"},
+						},
+					},
+					{
 						Type: "write_acknowledgement",
 						Attributes: []cosmos.EventAttribute{
 							{Key: "msg_index", Value: "0"},
@@ -665,11 +674,7 @@ func TestCosmosConvertBlock_ParsesRecvPacketTransfer(t *testing.T) {
 	assert.Equal(t, "cosmos1sender", tx.FromAddress)
 	assert.Equal(t, "osmo1receiver", tx.ToAddress)
 	assert.Equal(t, "250000", tx.Amount)
-	assert.Equal(
-		t,
-		deriveCosmosRecvDenomFromPacket("uusdc", "transfer", "channel-0", "transfer", "channel-7"),
-		tx.AssetAddress,
-	)
+	assert.Equal(t, "ibc/498A0751C798A0D9A389AA3691123DADA57DAA4FE165D5C75894505B876BA6E4", tx.AssetAddress)
 }
 
 func TestCosmosConvertBlock_DedupsRecvPacketWithBankTransfer(t *testing.T) {
@@ -712,14 +717,6 @@ func TestCosmosConvertBlock_DedupsRecvPacketWithBankTransfer(t *testing.T) {
 				Code: 0,
 				Events: []cosmos.Event{
 					{
-						Type: "transfer",
-						Attributes: []cosmos.EventAttribute{
-							{Key: "sender", Value: "cosmos1escrowmodule"},
-							{Key: "recipient", Value: "cosmos1receiver"},
-							{Key: "amount", Value: "250000uusdc"},
-						},
-					},
-					{
 						Type: "recv_packet",
 						Attributes: []cosmos.EventAttribute{
 							{Key: "packet_data", Value: "{\"amount\":\"250000\",\"denom\":\"uusdc\",\"receiver\":\"cosmos1receiver\",\"sender\":\"cosmos1sourceuser\"}"},
@@ -727,6 +724,15 @@ func TestCosmosConvertBlock_DedupsRecvPacketWithBankTransfer(t *testing.T) {
 							{Key: "packet_src_channel", Value: "channel-0"},
 							{Key: "packet_dst_port", Value: "transfer"},
 							{Key: "packet_dst_channel", Value: "channel-0"},
+							{Key: "msg_index", Value: "0"},
+						},
+					},
+					{
+						Type: "transfer",
+						Attributes: []cosmos.EventAttribute{
+							{Key: "sender", Value: "cosmos1escrowmodule"},
+							{Key: "recipient", Value: "cosmos1receiver"},
+							{Key: "amount", Value: "250000uusdc"},
 							{Key: "msg_index", Value: "0"},
 						},
 					},
@@ -751,11 +757,7 @@ func TestCosmosConvertBlock_DedupsRecvPacketWithBankTransfer(t *testing.T) {
 	assert.Equal(t, "cosmos1sourceuser", tx.FromAddress)
 	assert.Equal(t, "cosmos1receiver", tx.ToAddress)
 	assert.Equal(t, "250000", tx.Amount)
-	assert.Equal(
-		t,
-		deriveCosmosRecvDenomFromPacket("uusdc", "transfer", "channel-0", "transfer", "channel-0"),
-		tx.AssetAddress,
-	)
+	assert.Equal(t, "uusdc", tx.AssetAddress)
 }
 
 func TestCosmosConvertBlock_KeepNativeTransferInIBCSendTx(t *testing.T) {
@@ -1032,9 +1034,20 @@ func TestCosmosConvertBlock_SkipsRecvPacketWhenAckFailed(t *testing.T) {
 						},
 					},
 					{
+						Type: "transfer",
+						Attributes: []cosmos.EventAttribute{
+							{Key: "sender", Value: "osmo1transfermodule"},
+							{Key: "recipient", Value: "osmo1receiver"},
+							{Key: "amount", Value: "250000ibc/498A0751C798A0D9A389AA3691123DADA57DAA4FE165D5C75894505B876BA6E4"},
+							{Key: "msg_index", Value: "0"},
+						},
+					},
+					{
 						Type: "write_acknowledgement",
 						Attributes: []cosmos.EventAttribute{
 							{Key: "msg_index", Value: "0"},
+							{Key: "packet_dst_port", Value: "transfer"},
+							{Key: "packet_dst_channel", Value: "channel-7"},
 							{Key: "packet_ack", Value: "{\"error\":\"failed\"}"},
 						},
 					},
