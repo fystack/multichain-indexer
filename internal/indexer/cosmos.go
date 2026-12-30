@@ -487,8 +487,7 @@ type cosmosPacketData struct {
 	Sender   string `json:"sender"`
 }
 
-// dropFailedCosmosPacketEvents removes events of packets acknowledged with an error:
-// ibc-go can still emit them although their state changes were reverted.
+// ibc-go can emit events of a packet acknowledged with an error although its state changes were reverted.
 func dropFailedCosmosPacketEvents(events []cosmos.Event) []cosmos.Event {
 	kept := make([]cosmos.Event, 0, len(events))
 	openPacket, openAt := "", -1

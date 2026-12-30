@@ -962,8 +962,7 @@ func (t *TonIndexer) parseMatchedTransactions(
 	return assignTransferIndexes([]types.Transaction{base}), nil
 }
 
-// tonTxSucceeded reports whether the contract accepted the message. An owner wallet can keep TON from an
-// aborted transaction, so native credits use tonValueBounced instead.
+// Not for native credits: a wallet can keep TON from an aborted transaction (see tonValueBounced).
 func tonTxSucceeded(tx *tlb.Transaction) bool {
 	description, ok := tx.Description.(tlb.TransactionDescriptionOrdinary)
 	return ok && !description.Aborted
@@ -978,8 +977,7 @@ func tonValueBounced(tx *tlb.Transaction) bool {
 	return bounced
 }
 
-// provenJettonWallet returns the owner and master of a jetton wallet its master confirms. Anyone can deploy a
-// contract claiming a known master, so an unconfirmed wallet yields empty strings; an error means retry the block.
+// provenJettonWallet returns empty strings unless the master confirms the wallet; an error means retry the block.
 func (t *TonIndexer) provenJettonWallet(ctx context.Context, wallet string) (owner, master string, err error) {
 	if wallet == "" {
 		return "", "", nil
