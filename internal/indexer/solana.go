@@ -464,6 +464,55 @@ func solanaParseTokenTransfer(ix solana.Instruction, accountKeys []solana.Accoun
 	}
 }
 
+type solanaTokenAccount struct {
+	owner, mint string
+	// received is how much of mint the account gained over the tx; zero if it was closed.
+	received uint64
+}
+
+func solanaTokenAccounts(meta *solana.TxnMeta, keys []solana.AccountKey) map[string]solanaTokenAccount {
+	out := make(map[string]solanaTokenAccount, len(meta.PostTokenBalances))
+	before := make(map[uint64]solana.TokenBalance, len(meta.PreTokenBalances))
+	for _, tb := range meta.PreTokenBalances {
+		if tb.AccountIndex < uint64(len(keys)) {
+			before[tb.AccountIndex] = tb
+			out[keys[tb.AccountIndex].Pubkey] = solanaTokenAccount{owner: tb.Owner, mint: tb.Mint}
+		}
+	}
+	for _, tb := range meta.PostTokenBalances {
+		if tb.AccountIndex < uint64(len(keys)) {
+			out[keys[tb.AccountIndex].Pubkey] = solanaTokenAccount{
+				owner:    tb.Owner,
+				mint:     tb.Mint,
+				received: solanaReceived(before[tb.AccountIndex], tb),
+			}
+		}
+	}
+	return out
+}
+
+// solanaReceived returns 0 when a balance is unreadable, so nothing is credited.
+func solanaReceived(before, after solana.TokenBalance) uint64 {
+	post, err := strconv.ParseUint(after.UiTokenAmount.Amount, 10, 64)
+	if err != nil {
+		return 0
+	}
+	// A new account, or one closed and reopened for another mint, started from zero.
+	if before.Mint != after.Mint {
+		return post
+	}
+	pre, err := strconv.ParseUint(before.UiTokenAmount.Amount, 10, 64)
+	if err != nil || post <= pre {
+		return 0
+	}
+	return post - pre
+}
+
+// NormalizeForDirection gives an outgoing event the amount the sender spent.
+func (s *SolanaIndexer) NormalizeForDirection(tx types.Transaction, direction string) types.Transaction {
+	return normalizeDirectionalMetadata(tx, direction)
+}
+
 func (s *SolanaIndexer) extractSolanaTransfers(networkID string, slot uint64, ts uint64, b *solana.GetBlockResult) []types.Transaction {
 	out := make([]types.Transaction, 0)
 	for txIdx, tx := range b.Transactions {
@@ -480,34 +529,7 @@ func (s *SolanaIndexer) extractSolanaTransfers(networkID string, slot uint64, ts
 		fee := decimal.NewFromInt(int64(tx.Meta.Fee))
 		accountKeys := tx.Transaction.Message.AccountKeys
 
-		// Build token-account -> (owner, mint) lookup from token balance metadata.
-		// This isn't used to infer transfers; only to map SPL token accounts to owners/mints.
-		tokenOwnerByAcc := map[string]string{}
-		tokenMintByAcc := map[string]string{}
-		for _, tb := range tx.Meta.PreTokenBalances {
-			idx := int(tb.AccountIndex)
-			if idx >= 0 && idx < len(accountKeys) {
-				acc := accountKeys[idx].Pubkey
-				if tb.Owner != "" {
-					tokenOwnerByAcc[acc] = tb.Owner
-				}
-				if tb.Mint != "" {
-					tokenMintByAcc[acc] = tb.Mint
-				}
-			}
-		}
-		for _, tb := range tx.Meta.PostTokenBalances {
-			idx := int(tb.AccountIndex)
-			if idx >= 0 && idx < len(accountKeys) {
-				acc := accountKeys[idx].Pubkey
-				if tb.Owner != "" {
-					tokenOwnerByAcc[acc] = tb.Owner
-				}
-				if tb.Mint != "" {
-					tokenMintByAcc[acc] = tb.Mint
-				}
-			}
-		}
+		tokenAccounts := solanaTokenAccounts(tx.Meta, accountKeys)
 
 		transferIdx := 0
 
@@ -533,37 +555,52 @@ func (s *SolanaIndexer) extractSolanaTransfers(networkID string, slot uint64, ts
 		}
 
 		appendSPL := func(srcTokenAcc, dstTokenAcc, mint string, amount uint64) {
-			fromOwner := tokenOwnerByAcc[srcTokenAcc]
-			toOwner := tokenOwnerByAcc[dstTokenAcc]
-
-			if !s.isMonitoredTransfer(fromOwner, toOwner) {
-				return
-			}
-
+			src, dst := tokenAccounts[srcTokenAcc], tokenAccounts[dstTokenAcc]
 			if mint == "" {
-				mint = tokenMintByAcc[srcTokenAcc]
-				if mint == "" {
-					mint = tokenMintByAcc[dstTokenAcc]
-				}
+				mint = dst.mint
+			}
+			if mint == "" {
+				mint = src.mint
 			}
 			if mint == "" {
 				return
 			}
 
-			out = append(out, types.Transaction{
+			// An account can change owner or mint mid-tx, so only credit tokens it still holds after the tx.
+			credited := uint64(0)
+			if dst.mint == mint {
+				credited = min(amount, dst.received)
+			}
+			toOwner := ""
+			sourceAmount := amount
+			if credited > 0 {
+				dst.received -= credited
+				tokenAccounts[dstTokenAcc] = dst
+				toOwner, amount = dst.owner, credited
+			}
+
+			if !s.isMonitoredTransfer(src.owner, toOwner) {
+				return
+			}
+
+			transfer := types.Transaction{
 				TxHash:        txHash,
 				NetworkId:     networkID,
 				BlockNumber:   slot,
 				BlockHash:     b.Blockhash,
 				TransferIndex: fmt.Sprintf("%d:%d", txIdx, transferIdx),
-				FromAddress:   fromOwner,
+				FromAddress:   src.owner,
 				ToAddress:     toOwner,
 				AssetAddress:  mint,
 				Amount:        strconv.FormatUint(amount, 10),
 				Type:          constant.TxTypeTokenTransfer,
 				TxFee:         fee,
 				Timestamp:     ts,
-			})
+			}
+			if amount != sourceAmount {
+				transfer.SetMetadata(metadataKeySourceAmount, strconv.FormatUint(sourceAmount, 10))
+			}
+			out = append(out, transfer)
 			transferIdx++
 		}
 
