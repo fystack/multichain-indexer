@@ -31,6 +31,15 @@ func (tx *Txn) IsSuccessful() bool {
 	}
 }
 
+// IsSuccessful checks the receipt result, which is empty for a successful native transfer.
+func (ti *TxnInfo) IsSuccessful() bool {
+	if ti == nil {
+		return false
+	}
+	result := strings.ToUpper(strings.TrimSpace(ti.Receipt.Result))
+	return !strings.EqualFold(strings.TrimSpace(ti.Result), "FAILED") && (result == "" || result == "SUCCESS")
+}
+
 // ExtractTransfers collects transfers from txn + receipt info
 func (tx *Txn) ExtractTransfers(network, blockHash string, info *TxnInfo, ts uint64) []types.Transaction {
 	var out []types.Transaction

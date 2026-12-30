@@ -208,3 +208,25 @@ func TestTronProcessBlock_RejectsReceiptFromOtherBlockNumber(t *testing.T) {
 	_, err := newTestTronIndexer(tronMainnetTo).processBlock(block, []*tron.TxnInfo{info})
 	require.ErrorContains(t, err, "is for block 87831637")
 }
+
+func TestTronProcessBlock_SkipsFailedTransactions(t *testing.T) {
+	for name, fail := range map[string]func(*tron.TxnInfo){
+		"receipt result": func(info *tron.TxnInfo) { info.Receipt.Result = "REVERT" },
+		"info result":    func(info *tron.TxnInfo) { info.Result = "FAILED" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			block, info := loadTronMainnetFixture(t)
+			fail(info)
+			block.Transactions[0].RawData.Contract = append(block.Transactions[0].RawData.Contract, tron.Contract{
+				Type: tron.ContractTypeTransfer,
+				Parameter: tron.ContractParam{Value: json.RawMessage(
+					`{"owner_address":"41ba21fb50b479029a74f1436b55b224fa096674e8","to_address":"41574e52f24239f252275fdb8d64f42d71e0b9a05d","amount":5}`,
+				)},
+			})
+
+			got, err := newTestTronIndexer(tronMainnetTo).processBlock(block, []*tron.TxnInfo{info})
+			require.NoError(t, err)
+			assert.Empty(t, got.Transactions)
+		})
+	}
+}

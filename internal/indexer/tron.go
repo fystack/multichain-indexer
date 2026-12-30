@@ -138,7 +138,7 @@ func (t *TronIndexer) processBlock(
 	// Parse receipts logs (TRC20/721)
 	networkId := t.GetNetworkId()
 	for _, ti := range txns {
-		if ti == nil {
+		if !ti.IsSuccessful() {
 			continue
 		}
 		transfers := make([]types.Transaction, 0, len(ti.Log))
@@ -170,7 +170,8 @@ func (t *TronIndexer) processBlock(
 
 	// Parse top-level contracts (TRX transfer, TRC10)
 	for _, rawTx := range tronBlock.Transactions {
-		if !rawTx.IsSuccessful() {
+		info := infoByID[rawTx.TxID]
+		if !rawTx.IsSuccessful() || (info != nil && !info.IsSuccessful()) {
 			logger.Debug("Skipping failed transaction", "txid", rawTx.TxID)
 			continue
 		}
@@ -179,10 +180,10 @@ func (t *TronIndexer) processBlock(
 		blkNum := uint64(tronBlock.BlockHeader.RawData.Number)
 		fee := decimal.Zero
 
-		if ti := infoByID[rawTx.TxID]; ti != nil {
-			ts = tron.ConvertTronTimestamp(ti.BlockTimestamp)
-			blkNum = uint64(ti.BlockNumber)
-			fee = ti.TotalFeeTRX()
+		if info != nil {
+			ts = tron.ConvertTronTimestamp(info.BlockTimestamp)
+			blkNum = uint64(info.BlockNumber)
+			fee = info.TotalFeeTRX()
 		}
 
 		for contractIndex, contract := range rawTx.RawData.Contract {
