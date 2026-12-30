@@ -192,6 +192,12 @@ func TestConvertAptosBlock_ParsesCoinTransferFromScriptPayload(t *testing.T) {
 }
 
 func TestConvertAptosBlock_ParsesFungibleAssetTransferFromMultisigExecution(t *testing.T) {
+	const (
+		sender    = "0x3a7936eefc38e9578a86d9c7e06f24360982fed60e0e79a78b51da001c91cee7"
+		recipient = "0xff26f441129a3727d21548cf080705700349b56e4ce616f07d80d87bb92bdb0c"
+		metadata  = "0x69091fbab5f7d635ee7ac5098cf0c1efbe31d68fec0f2cd565e8d168daf52832"
+	)
+	senderStore, recipientStore := aptosPrimaryStore(sender, metadata), aptosPrimaryStore(recipient, metadata)
 	idx := &AptosIndexer{
 		chainName: "aptos_testnet",
 		config: config.ChainConfig{
@@ -209,7 +215,7 @@ func TestConvertAptosBlock_ParsesFungibleAssetTransferFromMultisigExecution(t *t
 				Hash:         "0x7174ba76d79ae15137615f6bce268c8c33f0a288b6e462d78af5731097215f5a",
 				Timestamp:    "1772610461650250",
 				Success:      true,
-				Sender:       "0x3a7936eefc38e9578a86d9c7e06f24360982fed60e0e79a78b51da001c91cee7",
+				Sender:       sender,
 				GasUsed:      "572",
 				GasUnitPrice: "100",
 				Payload: &aptos.TransactionPayload{
@@ -217,14 +223,14 @@ func TestConvertAptosBlock_ParsesFungibleAssetTransferFromMultisigExecution(t *t
 					Function: "0x1::multisig_account::execute_transaction",
 				},
 				Events: []aptos.Event{
-					fungibleAssetEvent(t, "7", "0x1111", "0x1::fungible_asset::Withdraw", "500000"),
-					fungibleAssetEvent(t, "8", "0x2222", "0x1::fungible_asset::Deposit", "500000"),
+					fungibleAssetEvent(t, "7", senderStore, "0x1::fungible_asset::Withdraw", "500000"),
+					fungibleAssetEvent(t, "8", recipientStore, "0x1::fungible_asset::Deposit", "500000"),
 				},
 				Changes: []aptos.WriteSetChange{
-					objectCoreChange(t, "0x1111", "0x3a7936eefc38e9578a86d9c7e06f24360982fed60e0e79a78b51da001c91cee7"),
-					objectCoreChange(t, "0x2222", "0xff26f441129a3727d21548cf080705700349b56e4ce616f07d80d87bb92bdb0c"),
-					fungibleStoreChange(t, "0x1111", "0x69091fbab5f7d635ee7ac5098cf0c1efbe31d68fec0f2cd565e8d168daf52832"),
-					fungibleStoreChange(t, "0x2222", "0x69091fbab5f7d635ee7ac5098cf0c1efbe31d68fec0f2cd565e8d168daf52832"),
+					objectCoreChange(t, senderStore, sender),
+					objectCoreChange(t, recipientStore, recipient),
+					fungibleStoreChange(t, senderStore, metadata),
+					fungibleStoreChange(t, recipientStore, metadata),
 				},
 			},
 		},
@@ -235,13 +241,62 @@ func TestConvertAptosBlock_ParsesFungibleAssetTransferFromMultisigExecution(t *t
 	require.Len(t, block.Transactions, 1)
 
 	tx := block.Transactions[0]
-	assert.Equal(t, "0x3a7936eefc38e9578a86d9c7e06f24360982fed60e0e79a78b51da001c91cee7", tx.FromAddress)
-	assert.Equal(t, "0xff26f441129a3727d21548cf080705700349b56e4ce616f07d80d87bb92bdb0c", tx.ToAddress)
+	assert.Equal(t, sender, tx.FromAddress)
+	assert.Equal(t, recipient, tx.ToAddress)
 	assert.Equal(t, "500000", tx.Amount)
 	assert.Equal(t, constant.TxTypeTokenTransfer, tx.Type)
-	assert.Equal(t, "0x69091fbab5f7d635ee7ac5098cf0c1efbe31d68fec0f2cd565e8d168daf52832", tx.AssetAddress)
+	assert.Equal(t, metadata, tx.AssetAddress)
 	assert.Equal(t, "0.000572", tx.TxFee.String())
 	assert.Equal(t, "0:0:seq:7:8:0:1", tx.TransferIndex)
+}
+
+func TestConvertAptosBlock_IgnoresUnprovenFungibleAssetDeposits(t *testing.T) {
+	const (
+		attacker = "0xa77ac"
+		victim   = "0xbeef"
+		usdt     = "0x357b0b74bc833e95a115ad22604854d6b0fca151cecd94111770e5d6ffc9dc2b"
+	)
+	withdraw := func(store string) aptos.Event {
+		return fungibleAssetEvent(t, "0", store, "0x1::fungible_asset::Withdraw", "1000")
+	}
+	deposit := func(store string) aptos.Event {
+		return fungibleAssetEvent(t, "0", store, "0x1::fungible_asset::Deposit", "1000")
+	}
+	secondaryStore := []aptos.WriteSetChange{
+		objectCoreChange(t, "0xaaa", attacker), fungibleStoreChange(t, "0xaaa", usdt),
+		objectCoreChange(t, "0x5afe", victim), fungibleStoreChange(t, "0x5afe", usdt),
+	}
+
+	for name, tx := range map[string]aptos.Transaction{
+		"round trip through a secondary store given to the wallet": {
+			Events:  []aptos.Event{withdraw("0xaaa"), deposit("0x5afe"), withdraw("0x5afe"), deposit("0xaaa")},
+			Changes: secondaryStore,
+		},
+		"secondary store that keeps the deposit": {
+			Events:  []aptos.Event{withdraw("0xaaa"), deposit("0x5afe")},
+			Changes: secondaryStore,
+		},
+		"store without metadata": {
+			Events:  []aptos.Event{withdraw("0x5afe"), deposit("0x5afe")},
+			Changes: []aptos.WriteSetChange{objectCoreChange(t, "0x5afe", victim)},
+		},
+		"coin events of an unknown coin": {
+			Events: []aptos.Event{
+				coinEvent(t, attacker, "9", "1", "0x1::coin::WithdrawEvent", "1000"),
+				coinEvent(t, victim, "8", "2", "0x1::coin::DepositEvent", "1000"),
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			idx := newTestAptosIndexer()
+			idx.pubkeyStore = mockAptosPubkeyStore{addresses: map[string]struct{}{victim: {}}}
+			tx.Type, tx.Hash, tx.Success, tx.Sender = "user_transaction", "0x1", true, attacker
+
+			block, err := idx.convertBlock(&aptos.BlockResponse{BlockHeight: "1", Transactions: []aptos.Transaction{tx}}, 1)
+			require.NoError(t, err)
+			assert.Empty(t, block.Transactions)
+		})
+	}
 }
 
 func TestConvertAptosBlock_ParsesBatchTransfersAsMultipleMovements(t *testing.T) {
