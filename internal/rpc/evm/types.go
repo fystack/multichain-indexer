@@ -3,7 +3,6 @@ package evm
 import (
 	"strings"
 
-	"github.com/fystack/multichain-indexer/pkg/common/logger"
 	"github.com/fystack/multichain-indexer/pkg/common/types"
 	"github.com/fystack/multichain-indexer/pkg/common/utils"
 	"github.com/shopspring/decimal"
@@ -111,24 +110,21 @@ func (l Log) parseERC20Transfers(
 	return []types.Transaction{transfer}, nil
 }
 
+// IsSuccessful reports success only when the receipt says so; see HasStatus for receipts without a status.
 func (r *TxnReceipt) IsSuccessful() bool {
-	if r == nil {
+	if r == nil || !r.HasStatus() {
 		return false
 	}
-	// eth_getTransactionReceipt didn’t always return a status—that field was added post-Byzantium and
-	//   some RPC providers (or archive data) still omit it. If we treated an empty string as failure, we’d
-	//   end up discarding perfectly good transfers from providers that don’t send the flag. The guard at
-	//   internal/rpc/evm/types.go:89 assumes “missing means the node didn’t supply it, not that the tx
-	//   failed,” so we keep the previous behavior unless the receipt explicitly says 0x0.
-	logger.Info("receipt status", "status", r.Status)
+	status, _ := utils.ParseHexUint64(r.Status)
+	return status == 1
+}
+
+func (r *TxnReceipt) HasStatus() bool {
 	if r.Status == "" {
-		return true
+		return false
 	}
-	status, err := utils.ParseHexUint64(r.Status)
-	if err != nil {
-		return true
-	}
-	return status != 0
+	_, err := utils.ParseHexUint64(r.Status)
+	return err == nil
 }
 
 // HasLogTopicFrom checks if the receipt contains a log with the given topic0

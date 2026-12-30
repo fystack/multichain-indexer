@@ -3,8 +3,8 @@ package indexer
 import (
 	"context"
 	"errors"
+	"math/big"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -153,7 +153,7 @@ func TestParseGnosisSafeETHTransfer(t *testing.T) {
 
 	idx := newTestEVMIndexer()
 	receiptMap := map[string]*evm.TxnReceipt{txHash: receipt}
-	typesBlock, err := idx.convertBlock(miniBlock, receiptMap, nil, map[string]bool{strings.ToLower(targetTx.To): true})
+	typesBlock, err := idx.convertBlock(miniBlock, receiptMap, nil, map[string]bool{targetTx.Hash: true})
 	require.NoError(t, err)
 
 	t.Logf("Extracted %d transfers from block", len(typesBlock.Transactions))
@@ -246,7 +246,7 @@ func TestParseGnosisSafeETHTransfer_Sepolia(t *testing.T) {
 
 	idx := newTestSepoliaIndexer()
 	receiptMap := map[string]*evm.TxnReceipt{txHash: receipt}
-	typesBlock, err := idx.convertBlock(miniBlock, receiptMap, nil, map[string]bool{strings.ToLower(targetTx.To): true})
+	typesBlock, err := idx.convertBlock(miniBlock, receiptMap, nil, map[string]bool{targetTx.Hash: true})
 	require.NoError(t, err)
 
 	t.Logf("Extracted %d transfers from block", len(typesBlock.Transactions))
@@ -311,8 +311,8 @@ func TestConvertBlock_DebugTraceDisabled_SafeHeuristicUnchanged(t *testing.T) {
 	}
 
 	receiptMap := map[string]*evm.TxnReceipt{"0xtx1": receipt}
-	canonicalSafes := map[string]bool{"0x84ba2321d46814fb1aa69a7b71882efea50f700c": true}
-	result, err := idx.convertBlock(block, receiptMap, nil, canonicalSafes) // traces=nil
+	confirmedSafeTxs := map[string]bool{block.Transactions[0].Hash: true}
+	result, err := idx.convertBlock(block, receiptMap, nil, confirmedSafeTxs) // traces=nil
 	require.NoError(t, err)
 
 	// Safe heuristic should still extract the transfer
@@ -344,8 +344,17 @@ type safeCheckClient struct {
 	evm.EthereumAPI
 	code      map[string]string
 	slot0     map[string]map[string]string // address -> block -> word
+	balance   map[string]string // block -> wei
 	err       error
 	codeCalls int
+}
+
+func (c *safeCheckClient) GetBalance(_ context.Context, _, block string) (*big.Int, error) {
+	if c.err != nil {
+		return nil, c.err
+	}
+	balance, _ := new(big.Int).SetString(c.balance[block], 10)
+	return balance, nil
 }
 
 func (c *safeCheckClient) GetCode(_ context.Context, address, _ string) (string, error) {
@@ -382,6 +391,7 @@ func TestCheckSafeCandidates(t *testing.T) {
 		"0xreal2": successReceipt("0xreal2", realSafe),
 		"0xfake":  successReceipt("0xfake", fakeSafe),
 	}
+	paidEachBlock := map[string]string{"0x0": "0", "0x1": "100000000000000000", "0x2": "200000000000000000"}
 	officialAt := func(blocks ...string) map[string]string {
 		m := map[string]string{}
 		for _, b := range blocks {
@@ -402,12 +412,13 @@ func TestCheckSafeCandidates(t *testing.T) {
 				realSafe: officialAt("0x0", "0x1", "0x2"),
 				fakeSafe: officialAt("0x0", "0x1", "0x2"),
 			},
+			balance: paidEachBlock,
 		}
 		idx := newIndexer(client)
 
 		confirmed, failures := idx.checkSafeCandidates(context.Background(), blocks, receipts, nil)
 		assert.Empty(t, failures)
-		assert.Equal(t, safeConfirmations{1: {realSafe: true}, 2: {realSafe: true}}, confirmed)
+		assert.Equal(t, safeConfirmations{1: {"0xreal1": true}, 2: {"0xreal2": true}}, confirmed)
 
 		// Proxy code is cached; only the fake is looked up again.
 		client.codeCalls = 0
@@ -427,6 +438,59 @@ func TestCheckSafeCandidates(t *testing.T) {
 		confirmed, failures := idx.checkSafeCandidates(context.Background(), blocks, receipts, nil)
 		assert.Empty(t, failures)
 		assert.Equal(t, safeConfirmations{}, confirmed)
+	})
+
+	paidSafe := func(balance map[string]string) *safeCheckClient {
+		return &safeCheckClient{
+			code:    map[string]string{realSafe: safeProxyV130RuntimeTest},
+			slot0:   map[string]map[string]string{realSafe: officialAt("0x0", "0x1", "0x2")},
+			balance: balance,
+		}
+	}
+
+	t.Run("a payment the recipient's balance does not show is rejected", func(t *testing.T) {
+		idx := newIndexer(paidSafe(map[string]string{"0x0": "5", "0x1": "5", "0x2": "100000000000000005"}))
+
+		confirmed, failures := idx.checkSafeCandidates(context.Background(), blocks, receipts, nil)
+		assert.Empty(t, failures)
+		assert.Equal(t, safeConfirmations{2: {"0xreal2": true}}, confirmed)
+	})
+
+	t.Run("an unpaid claim does not hide a real payment in the same block", func(t *testing.T) {
+		client := paidSafe(map[string]string{"0x0": "0", "0x1": "100000000000000000"})
+		idx := newIndexer(client)
+		block := map[uint64]*evm.Block{1: {Number: "0x1", Transactions: []evm.Txn{safeTx("0xreal1", realSafe), safeTx("0xreal2", realSafe)}}}
+
+		confirmed, failures := idx.checkSafeCandidates(context.Background(), block, receipts, nil)
+		assert.Empty(t, failures)
+		assert.Equal(t, safeConfirmations{1: {"0xreal1": true}}, confirmed)
+	})
+
+	const recipient = "0xc26dc13d057824342d5480b153f288bd1c5e3e9d"
+
+	t.Run("one real payment does not cover a second claimed one", func(t *testing.T) {
+		idx := newIndexer(paidSafe(map[string]string{"0x0": "0", "0x1": "100000000000000000"}))
+		direct := evm.Txn{Hash: "0xdirect", From: "0xsender", To: recipient, Value: "0x16345785d8a0000", Input: "0x"}
+		block := map[uint64]*evm.Block{1: {Number: "0x1", Transactions: []evm.Txn{direct, safeTx("0xreal1", realSafe)}}}
+		withDirect := map[string]*evm.TxnReceipt{"0xreal1": receipts["0xreal1"], "0xdirect": {Status: "0x1"}}
+
+		confirmed, failures := idx.checkSafeCandidates(context.Background(), block, withDirect, nil)
+		assert.Empty(t, failures)
+		assert.Empty(t, confirmed)
+	})
+
+	t.Run("a recipient spending in the same block still gets its payment", func(t *testing.T) {
+		idx := newIndexer(paidSafe(map[string]string{"0x0": "50000000000021000", "0x1": "100000000000000000"}))
+		spend := evm.Txn{Hash: "0xspend", From: recipient, To: "0xother", Value: "0xb1a2bc2ec50000", Input: "0x"}
+		block := map[uint64]*evm.Block{1: {Number: "0x1", Transactions: []evm.Txn{spend, safeTx("0xreal1", realSafe)}}}
+		withSpend := map[string]*evm.TxnReceipt{
+			"0xreal1": receipts["0xreal1"],
+			"0xspend": {Status: "0x1", GasUsed: "0x5208", EffectiveGasPrice: "0x1"},
+		}
+
+		confirmed, failures := idx.checkSafeCandidates(context.Background(), block, withSpend, nil)
+		assert.Empty(t, failures)
+		assert.Equal(t, safeConfirmations{1: {"0xreal1": true}}, confirmed)
 	})
 
 	t.Run("a failed lookup fails every block with that Safe", func(t *testing.T) {
@@ -452,6 +516,14 @@ func TestCheckSafeCandidates(t *testing.T) {
 		assert.Empty(t, failures)
 		assert.Zero(t, client.codeCalls)
 	})
+}
+
+func TestConvertBlock_RejectsReceiptWithoutStatus(t *testing.T) {
+	idx := &EVMIndexer{chainName: "ethereum", config: config.ChainConfig{NetworkId: "eth"}}
+	block := &evm.Block{Number: "0x1", Transactions: []evm.Txn{{Hash: "0xtx1", From: "0xa", To: "0xb", Value: "0x1"}}}
+
+	_, err := idx.convertBlock(block, map[string]*evm.TxnReceipt{"0xtx1": {}}, nil, nil)
+	require.ErrorContains(t, err, "no valid status")
 }
 
 func TestConvertBlock_TraceOverridesSafeHeuristic(t *testing.T) {

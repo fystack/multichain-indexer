@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"strconv"
 	"strings"
 	"time"
@@ -103,6 +104,21 @@ func (c *Client) GetStorageAt(ctx context.Context, address, slot, block string) 
 		return "", fmt.Errorf("failed to unmarshal storage word: %w", err)
 	}
 	return word, nil
+}
+
+func (c *Client) GetBalance(ctx context.Context, address, block string) (*big.Int, error) {
+	resp, err := c.CallRPC(ctx, "eth_getBalance", []any{address, block})
+	if err != nil {
+		return nil, fmt.Errorf("eth_getBalance failed: %w", err)
+	}
+	var balance string
+	if err := json.Unmarshal(resp.Result, &balance); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal balance: %w", err)
+	}
+	if balance == "" {
+		return nil, fmt.Errorf("eth_getBalance returned no balance for %s", address)
+	}
+	return utils.ParseHexBigInt(balance)
 }
 
 // GetBlockByNumber returns a block with full transaction data

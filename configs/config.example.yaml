@@ -56,6 +56,7 @@ chains:
     network_id: "ethereum_mainnet"
     internal_code: "ETH_MAINNET"
     type: "evm"
+    confirmations: 12 # stay behind the head so a reorg cannot credit a transfer twice
     start_block: 23080871
     poll_interval: "3s" # faster polling for Ethereum
     max_lag: 200 # skip ahead if regular worker falls this many blocks behind chain head (default: 100)
@@ -103,6 +104,7 @@ chains:
     network_id: "conflux_mainnet"
     internal_code: "CONFLUX_MAINNET"
     type: "evm"
+    confirmations: 20 # stay behind the head so a reorg cannot credit a transfer twice
     start_block: 0
     poll_interval: "3s"
     nodes:
@@ -114,6 +116,7 @@ chains:
     network_id: "conflux_testnet"
     internal_code: "CONFLUX_TESTNET"
     type: "evm"
+    confirmations: 20 # stay behind the head so a reorg cannot credit a transfer twice
     start_block: 0
     poll_interval: "3s"
     nodes:

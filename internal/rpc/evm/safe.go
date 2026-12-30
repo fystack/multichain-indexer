@@ -68,8 +68,8 @@ func IsSafeExecTransaction(input string) bool {
 // pipeline to avoid any side effects on existing transfer detection.
 //
 // Returns a native_transfer if all conditions are met:
-//   - tx.To was confirmed as an official Safe around this block (isCanonicalSafe)
-//   - Receipt contains ExecutionSuccess event emitted by the Safe contract (tx.To)
+//   - confirmed is true: the caller checked the Safe and the recipient's balance
+//   - Receipt contains ExecutionSuccess and no ExecutionFailure emitted by the Safe (tx.To)
 //   - Decoded operation == 0 (Call, not DelegateCall)
 //   - Decoded value > 0 (ETH is being sent)
 //   - Decoded data is empty (pure ETH transfer, not a contract call)
@@ -81,16 +81,17 @@ func ExtractSafeTransfers(
 	receipt *TxnReceipt,
 	network string,
 	blockNumber, ts uint64,
-	isCanonicalSafe bool,
+	confirmed bool,
 ) []types.Transaction {
-	if receipt == nil || !isCanonicalSafe {
+	if receipt == nil || !confirmed {
 		return nil
 	}
 
 	// Must have ExecutionSuccess event emitted by the Safe contract (tx.To).
 	// Checking the emitter address prevents false matches from events emitted
 	// by other contracts called within the same transaction.
-	if !receipt.HasLogTopicFrom(SAFE_EXECUTION_SUCCESS_TOPIC, tx.To) {
+	if !receipt.HasLogTopicFrom(SAFE_EXECUTION_SUCCESS_TOPIC, tx.To) ||
+		receipt.HasLogTopicFrom(SAFE_EXECUTION_FAILURE_TOPIC, tx.To) {
 		return nil
 	}
 

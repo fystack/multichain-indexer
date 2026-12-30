@@ -170,6 +170,14 @@ func TestExtractSafeTransfers_ExecutionFailure(t *testing.T) {
 	assert.Empty(t, transfers, "should skip when ExecutionFailure in receipt")
 }
 
+func TestExtractSafeTransfers_ExecutionFailureOverridesSuccess(t *testing.T) {
+	tx := safeTx()
+	receipt := makeSuccessReceipt(tx.Hash, safeContractAddr)
+	receipt.Logs = append(receipt.Logs, makeFailureReceipt(tx.Hash, safeContractAddr).Logs...)
+
+	assert.Empty(t, ExtractSafeTransfers(tx, receipt, "ethereum-mainnet", 22869070, 1700000000, true))
+}
+
 func TestExtractSafeTransfers_ExecutionSuccessFromWrongAddress(t *testing.T) {
 	tx := safeTx()
 	// ExecutionSuccess emitted by a DIFFERENT contract, not the Safe (tx.To)

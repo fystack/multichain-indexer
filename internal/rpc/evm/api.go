@@ -2,6 +2,7 @@ package evm
 
 import (
 	"context"
+	"math/big"
 
 	"github.com/fystack/multichain-indexer/internal/rpc"
 )
@@ -31,4 +32,5 @@ type EthereumAPI interface {
 	DebugTraceTransaction(ctx context.Context, txHash string) (*CallTrace, error)
 	GetCode(ctx context.Context, address, block string) (string, error)
 	GetStorageAt(ctx context.Context, address, slot, block string) (string, error)
+	GetBalance(ctx context.Context, address, block string) (*big.Int, error)
 }
