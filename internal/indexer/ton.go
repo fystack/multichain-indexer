@@ -591,7 +591,10 @@ func (t *TonIndexer) scanShardBlock(
 				continue
 			}
 
-			parsed := t.parseMatchedTransactions(ctx, tx)
+			parsed, err := t.parseMatchedTransactions(ctx, tx)
+			if err != nil {
+				return nil, err
+			}
 			for i := range parsed {
 				parsed[i].BlockNumber = uint64(masterSeqno)
 				if parsed[i].ToAddress == "" {
@@ -758,24 +761,24 @@ func (t *TonIndexer) isTrackedJettonWallet(walletRaw string) bool {
 func (t *TonIndexer) parseMatchedTransactions(
 	ctx context.Context,
 	tx *tlb.Transaction,
-) []types.Transaction {
+) ([]types.Transaction, error) {
 	if tx == nil || tx.IO.In == nil {
-		return nil
+		return nil, nil
 	}
 
 	if tx.IO.In.MsgType != tlb.MsgTypeInternal {
-		return nil
+		return nil, nil
 	}
 
 	intMsg, ok := tx.IO.In.Msg.(*tlb.InternalMessage)
 	if !ok || intMsg == nil {
-		return nil
+		return nil, nil
 	}
 	opcode, hasOpcode := messageOpcode(intMsg)
 
 	toAddress := normalizeTONAddressFromObj(intMsg.DstAddr)
 	if toAddress == "" {
-		return nil
+		return nil, nil
 	}
 
 	fromAddress := normalizeTONAddressFromObj(intMsg.SrcAddr)
@@ -806,32 +809,38 @@ func (t *TonIndexer) parseMatchedTransactions(
 	if intMsg.Bounced {
 		nativeAmount := nativeTONAmount(intMsg)
 		if nativeAmount == "" || nativeAmount == "0" {
-			return nil
+			return nil, nil
 		}
 
 		base.Type = constant.TxTypeNativeTransfer
 		base.Amount = nativeAmount
 		base.SetMetadataString("subtype", "bounced")
 		base.SetMetadataString("flow_id", buildTONFlowID(0, base))
-		return assignTransferIndexes([]types.Transaction{base})
+		return assignTransferIndexes([]types.Transaction{base}), nil
 	}
 
 	if hasOpcode && opcode == tonJettonTransferOpcode {
 		amount, destination, _, env, ok := parseJettonTransferEnvelope(intMsg)
 		destinationOwner := normalizeTONAddressFromObj(destination)
 		if !ok || amount == "" || amount == "0" || destinationOwner == "" {
-			return nil
+			return nil, nil
 		}
 
-		jettonWallet := normalizeTONAddressFromObj(intMsg.DstAddr)
-		if jettonWallet == "" {
-			return nil
+		// The recipient's side records transfers between monitored wallets.
+		if monitored, _, _ := t.matchMonitoredTONAddress(destinationOwner); monitored || !tonTxSucceeded(tx) {
+			return nil, nil
+		}
+		jettonWallet := toAddress
+		owner, master, err := t.provenJettonWallet(ctx, jettonWallet)
+		if err != nil || master == "" {
+			return nil, err
 		}
 
 		base.Type = constant.TxTypeTokenTransfer
 		base.Amount = amount
+		base.FromAddress = owner
 		base.ToAddress = destinationOwner
-		base.AssetAddress = t.resolveJettonMasterAddress(ctx, jettonWallet)
+		base.AssetAddress = master
 		base.SetMetadataString("related_address", jettonWallet)
 		base.SetMetadataString("subtype", "transfer")
 		protocol, subtype := classifyTONJettonProtocol(env.forwardPayload)
@@ -841,68 +850,69 @@ func (t *TonIndexer) parseMatchedTransactions(
 		}
 		base.SetMetadataString("subtype", subtype)
 		base.SetMetadataString("flow_id", buildTONFlowID(env.queryID, base))
-		return assignTransferIndexes([]types.Transaction{base})
+		return assignTransferIndexes([]types.Transaction{base}), nil
 	}
 
 	if hasOpcode && opcode == tonJettonTransferNotificationOpcode {
 		queryID, amount, sender, ok := parseJettonTransferNotificationBody(intMsg)
 		if !ok || amount == "" || amount == "0" {
-			return nil
+			return nil, nil
 		}
 
-		if sender != nil {
-			if normalizedSender := normalizeTONAddressFromObj(sender); normalizedSender != "" {
-				base.FromAddress = normalizedSender
-			}
+		// A tracked wallet is credited from its own internal_transfer.
+		jettonWallet := fromAddress
+		if t.isTrackedJettonWallet(jettonWallet) {
+			return nil, nil
+		}
+		owner, master, err := t.provenJettonWallet(ctx, jettonWallet)
+		if err != nil || master == "" || owner != toAddress {
+			return nil, err
 		}
 
-		jettonWallet := normalizeTONAddressFromObj(intMsg.SrcAddr)
+		if normalizedSender := normalizeTONAddressFromObj(sender); normalizedSender != "" {
+			base.FromAddress = normalizedSender
+		}
 		base.Type = constant.TxTypeTokenTransfer
 		base.Amount = amount
-		base.AssetAddress = t.resolveJettonMasterAddress(ctx, jettonWallet)
+		base.AssetAddress = master
 		base.SetMetadataString("related_address", jettonWallet)
 		base.SetMetadataString("protocol", "tep74")
 		base.SetMetadataString("subtype", "transfer_notification")
 		base.SetMetadataString("flow_id", buildTONFlowID(queryID, base))
-		return assignTransferIndexes([]types.Transaction{base})
+		return assignTransferIndexes([]types.Transaction{base}), nil
 	}
 
 	if hasOpcode && opcode == tonJettonInternalTransferOpcode {
 		queryID, amount, sender, _, ok := parseJettonInternalTransferBody(intMsg)
-		if !ok || amount == "" || amount == "0" {
-			return nil
+		if !ok || amount == "" || amount == "0" || !tonTxSucceeded(tx) {
+			return nil, nil
 		}
 
-		jettonWallet := normalizeTONAddressFromObj(intMsg.DstAddr)
-		if jettonWallet == "" {
-			return nil
+		jettonWallet := toAddress
+		owner, master, err := t.provenJettonWallet(ctx, jettonWallet)
+		if err != nil || master == "" {
+			return nil, err
 		}
 
-		if sender != nil {
-			if normalizedSender := normalizeTONAddressFromObj(sender); normalizedSender != "" {
-				base.FromAddress = normalizedSender
-			}
+		if normalizedSender := normalizeTONAddressFromObj(sender); normalizedSender != "" {
+			base.FromAddress = normalizedSender
 		}
-
-		if owner := t.resolveJettonOwnerAddress(ctx, jettonWallet); owner != "" {
-			base.ToAddress = owner
-		}
-
+		base.ToAddress = owner
 		base.Type = constant.TxTypeTokenTransfer
 		base.Amount = amount
-		base.AssetAddress = t.resolveJettonMasterAddress(ctx, jettonWallet)
+		base.AssetAddress = master
 		base.SetMetadataString("related_address", jettonWallet)
 		base.SetMetadataString("protocol", "tep74")
 		base.SetMetadataString("subtype", "internal_transfer")
 		base.SetMetadataString("flow_id", buildTONFlowID(queryID, base))
-		return assignTransferIndexes([]types.Transaction{base})
+		return assignTransferIndexes([]types.Transaction{base}), nil
 	}
 
 	if hasOpcode && opcode == tonJettonExcessesOpcode {
 		queryID, ok := parseJettonExcessesBody(intMsg)
 		nativeAmount := nativeTONAmount(intMsg)
-		if !ok || nativeAmount == "" || nativeAmount == "0" {
-			return nil
+		if !ok || nativeAmount == "" || nativeAmount == "0" || tonValueBounced(tx) {
+			return nil, nil
 		}
 
 		base.Type = constant.TxTypeNativeTransfer
@@ -910,137 +920,106 @@ func (t *TonIndexer) parseMatchedTransactions(
 		base.SetMetadataString("protocol", "tep74")
 		base.SetMetadataString("subtype", "excesses")
 		base.SetMetadataString("flow_id", buildTONFlowID(queryID, base))
-		return assignTransferIndexes([]types.Transaction{base})
+		return assignTransferIndexes([]types.Transaction{base}), nil
 	}
 
 	if hasOpcode && opcode == tonJettonBurnOpcode {
 		queryID, amount, _, ok := parseJettonBurnBody(intMsg)
-		if !ok || amount == "" || amount == "0" {
-			return nil
+		if !ok || amount == "" || amount == "0" || !tonTxSucceeded(tx) {
+			return nil, nil
 		}
 
-		jettonWallet := normalizeTONAddressFromObj(intMsg.DstAddr)
-		if jettonWallet == "" {
-			return nil
+		jettonWallet := toAddress
+		owner, master, err := t.provenJettonWallet(ctx, jettonWallet)
+		if err != nil || master == "" {
+			return nil, err
 		}
 
-		if owner := t.resolveJettonOwnerAddress(ctx, jettonWallet); owner != "" {
-			base.FromAddress = owner
-		}
+		base.FromAddress = owner
 		base.Type = constant.TxTypeTokenTransfer
 		base.Amount = amount
-		base.AssetAddress = t.resolveJettonMasterAddress(ctx, jettonWallet)
+		base.AssetAddress = master
 		base.SetMetadataString("related_address", jettonWallet)
 		base.SetMetadataString("protocol", "tep74")
 		base.SetMetadataString("subtype", "burn")
 		base.SetMetadataString("flow_id", buildTONFlowID(queryID, base))
-		return assignTransferIndexes([]types.Transaction{base})
+		return assignTransferIndexes([]types.Transaction{base}), nil
 	}
 
-	if hasOpcode && opcode == tonJettonBurnNotificationOpcode {
-		queryID, amount, owner, _, ok := parseJettonBurnNotificationBody(intMsg)
-		if !ok || amount == "" || amount == "0" {
-			return nil
-		}
-		if owner != nil {
-			if normalizedOwner := normalizeTONAddressFromObj(owner); normalizedOwner != "" {
-				base.FromAddress = normalizedOwner
-			}
-		}
-
-		jettonWallet := normalizeTONAddressFromObj(intMsg.SrcAddr)
-		base.Type = constant.TxTypeTokenTransfer
-		base.Amount = amount
-		base.AssetAddress = t.resolveJettonMasterAddress(ctx, jettonWallet)
-		base.SetMetadataString("related_address", jettonWallet)
-		base.SetMetadataString("protocol", "tep74")
-		base.SetMetadataString("subtype", "burn_notification")
-		base.SetMetadataString("flow_id", buildTONFlowID(queryID, base))
-		return assignTransferIndexes([]types.Transaction{base})
-	}
-
-	if !isSimpleTransferMessage(intMsg) {
-		return nil
+	if !isSimpleTransferMessage(intMsg) || tonValueBounced(tx) {
+		return nil, nil
 	}
 
 	nativeAmount := intMsg.Amount.Nano().String()
 	if nativeAmount == "" || nativeAmount == "0" {
-		return nil
+		return nil, nil
 	}
 
 	base.Type = constant.TxTypeNativeTransfer
 	base.Amount = nativeAmount
 	base.SetMetadataString("subtype", "transfer")
 	base.SetMetadataString("flow_id", buildTONFlowID(0, base))
-	return assignTransferIndexes([]types.Transaction{base})
+	return assignTransferIndexes([]types.Transaction{base}), nil
 }
 
-func (t *TonIndexer) resolveJettonOwnerAddress(ctx context.Context, walletAddress string) string {
-	if walletAddress == "" {
-		return ""
+// Not for native credits: a wallet can keep TON from an aborted transaction (see tonValueBounced).
+func tonTxSucceeded(tx *tlb.Transaction) bool {
+	description, ok := tx.Description.(tlb.TransactionDescriptionOrdinary)
+	return ok && !description.Aborted
+}
+
+func tonValueBounced(tx *tlb.Transaction) bool {
+	description, ok := tx.Description.(tlb.TransactionDescriptionOrdinary)
+	if !ok || description.BouncePhase == nil {
+		return false
+	}
+	_, bounced := description.BouncePhase.Phase.(tlb.BouncePhaseOk)
+	return bounced
+}
+
+// provenJettonWallet returns empty strings unless the master confirms the wallet; an error means retry the block.
+func (t *TonIndexer) provenJettonWallet(ctx context.Context, wallet string) (owner, master string, err error) {
+	if wallet == "" {
+		return "", "", nil
 	}
 
 	t.jettonMasterMu.RLock()
-	owner, ok := t.jettonOwners[walletAddress]
+	owner, master = t.jettonOwners[wallet], t.jettonMasters[wallet]
 	t.jettonMasterMu.RUnlock()
-	if ok && owner != "" {
-		return owner
+	if master != "" {
+		return owner, master, nil
 	}
 
-	resolvedOwner, resolvedMaster, err := t.client.ResolveJettonWalletData(ctx, walletAddress)
+	claimedOwner, claimedMaster, err := t.client.ResolveJettonWalletData(ctx, wallet)
 	if err != nil {
-		return ""
+		return "", "", retryableJettonError(wallet, err)
 	}
-
-	normalizedOwner := normalizeTONAddressRaw(resolvedOwner)
-	if normalizedOwner == "" {
-		normalizedOwner = resolvedOwner
+	owner, master = normalizeTONAddressRaw(claimedOwner), normalizeTONAddressRaw(claimedMaster)
+	if owner == "" || master == "" {
+		return "", "", nil
 	}
-
-	normalizedMaster := normalizeTONAddressRaw(resolvedMaster)
-	if normalizedMaster == "" {
-		normalizedMaster = resolvedMaster
+	confirmed, err := t.client.ResolveJettonWalletAddress(ctx, master, owner)
+	if err != nil {
+		return "", "", retryableJettonError(wallet, err)
+	}
+	if normalizeTONAddressRaw(confirmed) != wallet {
+		logger.Error("ignoring jetton wallet its master does not confirm", "wallet", wallet, "master", master, "owner", owner)
+		return "", "", nil
 	}
 
 	t.jettonMasterMu.Lock()
-	if normalizedOwner != "" {
-		t.jettonOwners[walletAddress] = normalizedOwner
-	}
-	if normalizedMaster != "" {
-		t.jettonMasters[walletAddress] = normalizedMaster
-	}
+	t.jettonOwners[wallet], t.jettonMasters[wallet] = owner, master
 	t.jettonMasterMu.Unlock()
-
-	return normalizedOwner
+	return owner, master, nil
 }
 
-func (t *TonIndexer) resolveJettonMasterAddress(ctx context.Context, walletAddress string) string {
-	if walletAddress == "" {
-		return ""
+// retryableJettonError drops errors a hostile contract can cause, so it cannot stall the indexer.
+func retryableJettonError(wallet string, err error) error {
+	if isRetryableTONGetTxError(err) {
+		return fmt.Errorf("verify jetton wallet %s: %w", wallet, err)
 	}
-
-	t.jettonMasterMu.RLock()
-	master, ok := t.jettonMasters[walletAddress]
-	t.jettonMasterMu.RUnlock()
-	if ok && master != "" {
-		return master
-	}
-
-	resolved, err := t.client.ResolveJettonMasterAddress(ctx, walletAddress)
-	if err != nil || resolved == "" {
-		return walletAddress
-	}
-
-	normalized := normalizeTONAddressRaw(resolved)
-	if normalized == "" {
-		normalized = resolved
-	}
-
-	t.jettonMasterMu.Lock()
-	t.jettonMasters[walletAddress] = normalized
-	t.jettonMasterMu.Unlock()
-
-	return normalized
+	logger.Error("ignoring jetton wallet that cannot be verified", "wallet", wallet, "err", err)
+	return nil
 }
 
 func (t *TonIndexer) matchMonitoredTONAddress(addr string) (bool, []string, string) {

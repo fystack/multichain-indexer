@@ -250,20 +250,6 @@ func (c *Client) ResolveJettonWalletAddress(
 	return walletAddr.StringRaw(), nil
 }
 
-func (c *Client) ResolveJettonMasterAddress(
-	ctx context.Context,
-	jettonWallet string,
-) (string, error) {
-	_, master, err := c.ResolveJettonWalletData(ctx, jettonWallet)
-	if err != nil {
-		return "", err
-	}
-	if master == "" {
-		return "", fmt.Errorf("jetton master address is nil")
-	}
-	return master, nil
-}
-
 func (c *Client) ResolveJettonWalletData(
 	ctx context.Context,
 	jettonWallet string,

@@ -2,9 +2,12 @@ package indexer
 
 import (
 	"context"
+	"crypto/sha3"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +27,8 @@ const (
 	aptosOctasPerAPT = int64(100_000_000)
 
 	aptosEntryFunctionPayload = "entry_function_payload"
+
+	aptosObjectDerivedScheme = 0xFC
 
 	aptosFnTransfer           = "0x1::aptos_account::transfer"
 	aptosFnTransferCoins      = "0x1::aptos_account::transfer_coins"
@@ -329,7 +334,7 @@ func extractAptosEventMovements(tx aptos.Transaction) []aptosEventMovement {
 				asset = fallbackAsset
 			}
 			if asset.TxType == "" {
-				asset = aptosAssetInfo{TxType: constant.TxTypeNativeTransfer}
+				continue
 			}
 
 			movements = append(movements, aptosEventMovement{
@@ -347,8 +352,13 @@ func extractAptosEventMovements(tx aptos.Transaction) []aptosEventMovement {
 				continue
 			}
 
+			metadata := storeMetadata[store]
+			if metadata == "" {
+				continue
+			}
+			// Anyone can give a wallet a secondary store and still drain it; only its primary store is the wallet's.
 			owner := storeOwners[store]
-			if owner == "" {
+			if owner == "" || aptosPrimaryStore(owner, metadata) != store {
 				owner = store
 			}
 			amount, ok := parseAptosEventAmount(evt.Data)
@@ -358,10 +368,7 @@ func extractAptosEventMovements(tx aptos.Transaction) []aptosEventMovement {
 
 			asset := aptosAssetInfo{
 				TxType:       constant.TxTypeTokenTransfer,
-				AssetAddress: storeMetadata[store],
-			}
-			if asset.AssetAddress == "" && hasFallbackAsset {
-				asset = fallbackAsset
+				AssetAddress: metadata,
 			}
 
 			movements = append(movements, aptosEventMovement{
@@ -570,6 +577,18 @@ func parseAptosFungibleStoreIndexes(changes []aptos.WriteSetChange) (map[string]
 	}
 
 	return storeOwners, storeMetadata
+}
+
+// aptosPrimaryStore derives sha3_256(owner || metadata || 0xFC), the address of owner's primary store.
+func aptosPrimaryStore(owner, metadata string) string {
+	ownerBytes, ownerErr := hex.DecodeString(strings.TrimPrefix(expandAptosAddress(owner), "0x"))
+	metadataBytes, metadataErr := hex.DecodeString(strings.TrimPrefix(expandAptosAddress(metadata), "0x"))
+	if ownerErr != nil || metadataErr != nil || len(ownerBytes) != 32 || len(metadataBytes) != 32 {
+		return ""
+	}
+	preimage := slices.Concat(ownerBytes, metadataBytes, []byte{aptosObjectDerivedScheme})
+	hash := sha3.Sum256(preimage)
+	return normalizeAptosAddress(hex.EncodeToString(hash[:]))
 }
 
 func parseAptosCoinTypeFromResourceType(resourceType string) (string, bool) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math/big"
 	"math/rand"
 	"strings"
 	"sync"
@@ -12,10 +13,12 @@ import (
 	"github.com/fystack/multichain-indexer/internal/rpc"
 	"github.com/fystack/multichain-indexer/internal/rpc/evm"
 	"github.com/fystack/multichain-indexer/pkg/common/config"
+	"github.com/fystack/multichain-indexer/pkg/common/constant"
 	"github.com/fystack/multichain-indexer/pkg/common/enum"
 	"github.com/fystack/multichain-indexer/pkg/common/logger"
 	"github.com/fystack/multichain-indexer/pkg/common/types"
 	"github.com/fystack/multichain-indexer/pkg/common/utils"
+	"github.com/shopspring/decimal"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -407,7 +410,7 @@ func (e *EVMIndexer) processBlocksAndReceipts(
 	return e.buildBlockResults(blockNums, blocks, txHashMap, allReceipts, traces, safes, safeCheckFailures), nil
 }
 
-// safeConfirmations holds, per block, the lowercased Safe addresses confirmed for that block.
+// safeConfirmations holds, per block, the hashes of Safe transactions whose native payment is proven.
 type safeConfirmations map[uint64]map[string]bool
 
 func (e *EVMIndexer) checkSafeCandidates(
@@ -424,43 +427,118 @@ func (e *EVMIndexer) checkSafeCandidates(
 			continue
 		}
 		checked := make(map[string]bool)
+		unclaimed := make(map[string]decimal.Decimal)
 		for _, tx := range block.Transactions {
-			if traces[tx.Hash] != nil || !evm.IsSafeExecTransaction(tx.Input) || tx.To == "" {
+			receipt := receipts[tx.Hash]
+			if traces[tx.Hash] != nil || !evm.IsSafeExecTransaction(tx.Input) || !receipt.IsSuccessful() {
 				continue
 			}
-			receipt := receipts[tx.Hash]
-			if !receipt.IsSuccessful() || !receipt.HasLogTopicFrom(evm.SAFE_EXECUTION_SUCCESS_TOPIC, tx.To) {
+			payments := evm.ExtractSafeTransfers(tx, receipt, e.GetNetworkId(), blockNum, 0, true)
+			if len(payments) == 0 {
 				continue
 			}
 			address := strings.ToLower(tx.To)
-			if checked[address] {
-				continue
-			}
-			checked[address] = true
-
-			isSafe, err := e.isCanonicalSafe(ctx, address, blockNum)
-			if err != nil {
-				logger.Warn("failed to check Safe contract; block will be retried",
-					"address", address, "tx", tx.Hash, "block", blockNum, "error", err)
-				failures[blockNum] = fmt.Errorf("check Safe contract %s: %w", address, err)
-				continue
+			isSafe, known := checked[address]
+			if !known {
+				var err error
+				if isSafe, err = e.isCanonicalSafe(ctx, address, blockNum); err != nil {
+					logger.Warn("failed to check Safe contract; block will be retried",
+						"address", address, "tx", tx.Hash, "block", blockNum, "error", err)
+					failures[blockNum] = fmt.Errorf("check Safe contract %s: %w", address, err)
+					break
+				}
+				checked[address] = isSafe
 			}
 			if !isSafe {
 				logger.Error("ignoring Safe execTransaction from a contract not confirmed as an official Safe",
 					"address", address, "tx", tx.Hash, "block", blockNum)
 				continue
 			}
+			payment := payments[0]
+			if e.pubkeyStore == nil || e.pubkeyStore.Exist(enum.NetworkTypeEVM, payment.ToAddress) {
+				left, known := unclaimed[payment.ToAddress]
+				if !known {
+					var err error
+					if left, err = e.unclaimedNativeReceipts(ctx, block, blockNum, payment.ToAddress, receipts, traces); err != nil {
+						logger.Warn("failed to check Safe payment; block will be retried",
+							"recipient", payment.ToAddress, "tx", tx.Hash, "block", blockNum, "error", err)
+						failures[blockNum] = fmt.Errorf("check Safe payment to %s: %w", payment.ToAddress, err)
+						break
+					}
+				}
+				left = left.Sub(decimal.RequireFromString(payment.Amount))
+				if left.IsNegative() {
+					logger.Error("ignoring Safe payment the recipient's balance does not show",
+						"address", address, "recipient", payment.ToAddress, "tx", tx.Hash, "block", blockNum)
+					continue
+				}
+				unclaimed[payment.ToAddress] = left
+			}
 			if confirmed[blockNum] == nil {
 				confirmed[blockNum] = make(map[string]bool)
 			}
-			confirmed[blockNum][address] = true
+			confirmed[blockNum][tx.Hash] = true
 		}
 	}
 	return confirmed, failures
 }
 
+// unclaimedNativeReceipts returns what recipient received in the block beyond its non-Safe native transfers.
+func (e *EVMIndexer) unclaimedNativeReceipts(
+	ctx context.Context,
+	block *evm.Block,
+	blockNum uint64,
+	recipient string,
+	receipts map[string]*evm.TxnReceipt,
+	traces map[string]*evm.CallTrace,
+) (decimal.Decimal, error) {
+	claimed := decimal.Zero
+	spent := decimal.Zero
+	for _, tx := range block.Transactions {
+		receipt := receipts[tx.Hash]
+		if strings.EqualFold(tx.From, recipient) {
+			spent = spent.Add(tx.CalcFee(receipt).Shift(18))
+			if receipt == nil || receipt.IsSuccessful() {
+				value, err := utils.ParseHexBigInt(tx.Value)
+				if err != nil {
+					return decimal.Zero, err
+				}
+				spent = spent.Add(decimal.NewFromBigInt(value, 0))
+			}
+		}
+		if !receipt.IsSuccessful() {
+			continue
+		}
+		for _, transfer := range e.extractTxTransfers(tx, receipt, traces[tx.Hash], false, blockNum, 0) {
+			if transfer.Type != constant.TxTypeNativeTransfer || !strings.EqualFold(transfer.ToAddress, recipient) {
+				continue
+			}
+			amount, err := decimal.NewFromString(transfer.Amount)
+			if err != nil {
+				return decimal.Zero, err
+			}
+			claimed = claimed.Add(amount)
+		}
+	}
+
+	var before, after *big.Int
+	err := e.failover.ExecuteWithRetry(ctx, func(c evm.EthereumAPI) error {
+		var err error
+		if before, err = c.GetBalance(ctx, recipient, fmt.Sprintf("0x%x", blockNum-1)); err != nil {
+			return err
+		}
+		after, err = c.GetBalance(ctx, recipient, fmt.Sprintf("0x%x", blockNum))
+		return err
+	})
+	if err != nil {
+		return decimal.Zero, err
+	}
+	growth := decimal.NewFromBigInt(new(big.Int).Sub(after, before), 0)
+	return growth.Add(spent).Sub(claimed), nil
+}
+
 // isCanonicalSafe requires an official singleton both before and after blockNum, so a singleton
-// swapped in an earlier block is caught; a swap and restore inside blockNum itself is not.
+// swapped in an earlier block is caught; unclaimedNativeReceipts covers a swap and restore inside blockNum.
 func (e *EVMIndexer) isCanonicalSafe(ctx context.Context, address string, blockNum uint64) (bool, error) {
 	if blockNum == 0 {
 		return false, nil
@@ -1183,7 +1261,7 @@ func (e *EVMIndexer) convertBlock(
 	eb *evm.Block,
 	receipts map[string]*evm.TxnReceipt,
 	traces map[string]*evm.CallTrace,
-	canonicalSafes map[string]bool,
+	confirmedSafeTxs map[string]bool,
 ) (*types.Block, error) {
 	num, _ := utils.ParseHexUint64(eb.Number)
 	ts, _ := utils.ParseHexUint64(eb.Timestamp)
@@ -1193,36 +1271,15 @@ func (e *EVMIndexer) convertBlock(
 		if receipt == nil {
 			continue
 		}
+		if !receipt.HasStatus() {
+			return nil, fmt.Errorf("receipt of tx %s has no valid status %q", tx.Hash, receipt.Status)
+		}
 		if !receipt.IsSuccessful() {
 			logger.Debug("[RECEIPTS] skipping failed tx", "tx", tx.Hash, "status", receipt.Status, "block", num)
 			continue
 		}
 		logger.Info("[RECEIPTS]", "tx", tx.Hash, "receipt", receipt)
-		var transfers []types.Transaction
-		fee := tx.CalcFee(receipt)
-		traced := false
-
-		// Use pre-fetched trace if available
-		if traces != nil {
-			if trace, ok := traces[tx.Hash]; ok && trace != nil {
-				transfers = append(transfers,
-					evm.ExtractInternalTransfers(trace, tx, fee, e.GetNetworkId(), num, ts)...)
-				traced = true
-			}
-		}
-
-		// Fallback: Safe heuristic when trace not available
-		if !traced && evm.IsSafeExecTransaction(tx.Input) {
-			transfers = append(transfers,
-				evm.ExtractSafeTransfers(tx, receipt, e.GetNetworkId(), num, ts,
-					canonicalSafes[strings.ToLower(tx.To)])...)
-		}
-
-		// Always extract top-level transfers (native + ERC20)
-		transfers = append(transfers, tx.ExtractTransfers(e.GetNetworkId(), receipt, num, ts)...)
-
-		// Cross-source dedup: trace + Safe + ExtractTransfers may overlap
-		transfers = utils.DedupTransfers(transfers)
+		transfers := e.extractTxTransfers(tx, receipt, traces[tx.Hash], confirmedSafeTxs[tx.Hash], num, ts)
 		allTransfers = append(allTransfers, transfers...)
 	}
 
@@ -1239,6 +1296,25 @@ func (e *EVMIndexer) convertBlock(
 		Timestamp:    ts,
 		Transactions: allTransfers,
 	}, nil
+}
+
+func (e *EVMIndexer) extractTxTransfers(
+	tx evm.Txn,
+	receipt *evm.TxnReceipt,
+	trace *evm.CallTrace,
+	safeConfirmed bool,
+	blockNum, ts uint64,
+) []types.Transaction {
+	var transfers []types.Transaction
+	if trace != nil {
+		transfers = evm.ExtractInternalTransfers(trace, tx, tx.CalcFee(receipt), e.GetNetworkId(), blockNum, ts)
+	} else if evm.IsSafeExecTransaction(tx.Input) {
+		transfers = evm.ExtractSafeTransfers(tx, receipt, e.GetNetworkId(), blockNum, ts, safeConfirmed)
+	}
+	transfers = append(transfers, tx.ExtractTransfers(e.GetNetworkId(), receipt, blockNum, ts)...)
+
+	// Trace, Safe and top-level extraction may overlap.
+	return utils.DedupTransfers(transfers)
 }
 
 // Helper functions for cleaner code

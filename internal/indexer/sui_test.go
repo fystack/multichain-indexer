@@ -43,9 +43,9 @@ func TestIsSuiNativeCoinType(t *testing.T) {
 			want:     true,
 		},
 		{
-			name:     "wrapped coin object",
-			coinType: "0x2::coin::Coin<0x2::sui::SUI>",
-			want:     true,
+			name:     "other coin parameterised by SUI",
+			coinType: "0xe711::fake::FAKE<0x2::sui::SUI>",
+			want:     false,
 		},
 		{
 			name:     "non-native coin",
@@ -79,7 +79,8 @@ func TestConvertTransactionClassifiesNativeSuiTransfer(t *testing.T) {
 	to := "0x476268833af5d2280a1f31bc4a2787cbb37b71f89cb9cbee6662c44fa3091838"
 
 	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("GMaQqzDioYJHQFseziR6xvWvAvuKaoPUWz3hCrXKhBYs"),
+		Digest:  strPtr("GMaQqzDioYJHQFseziR6xvWvAvuKaoPUWz3hCrXKhBYs"),
+		Effects: suiSucceeded(),
 		Transaction: &v2.Transaction{
 			Sender: &from,
 		},
@@ -115,7 +116,8 @@ func TestConvertTransactionClassifiesTokenTransfer(t *testing.T) {
 	to := "0xreceiver"
 
 	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("digest"),
+		Digest:  strPtr("digest"),
+		Effects: suiSucceeded(),
 		Transaction: &v2.Transaction{
 			Sender: &from,
 		},
@@ -134,72 +136,6 @@ func TestConvertTransactionClassifiesTokenTransfer(t *testing.T) {
 	require.Equal(t, "0x2::usdc::USDC", tx.AssetAddress)
 }
 
-func TestConvertTransactionsNormalizesPhaseEventsIntoMovements(t *testing.T) {
-	t.Parallel()
-
-	s := &SuiIndexer{
-		cfg: config.ChainConfig{InternalCode: "sui_mainnet"},
-	}
-
-	sender := "0x111"
-	validator := "0x333"
-	recipient := "0x222"
-
-	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("phase-digest"),
-		Transaction: &v2.Transaction{
-			Sender: &sender,
-			Kind: &v2.TransactionKind{
-				Kind: txKindPtr(v2.TransactionKind_PROGRAMMABLE_TRANSACTION),
-				Data: &v2.TransactionKind_ProgrammableTransaction{
-					ProgrammableTransaction: &v2.ProgrammableTransaction{
-						Commands: []*v2.Command{
-							{Command: &v2.Command_MoveCall{MoveCall: &v2.MoveCall{
-								Package:  strPtr("0x3"),
-								Module:   strPtr("sui_system"),
-								Function: strPtr("request_add_stake"),
-							}}},
-							{Command: &v2.Command_MoveCall{MoveCall: &v2.MoveCall{
-								Package:  strPtr("0x3"),
-								Module:   strPtr("sui_system"),
-								Function: strPtr("request_withdraw_stake"),
-							}}},
-							{Command: &v2.Command_MoveCall{MoveCall: &v2.MoveCall{
-								Package:  strPtr("0xswap"),
-								Module:   strPtr("pool"),
-								Function: strPtr("swap_exact_in"),
-							}}},
-						},
-					},
-				},
-			},
-		},
-		BalanceChanges: []*v2.BalanceChange{
-			{Address: &sender, CoinType: strPtr("0x2::sui::SUI"), Amount: strPtr("-1000")},
-			{Address: &recipient, CoinType: strPtr("0x2::sui::SUI"), Amount: strPtr("600")},
-			{Address: &sender, CoinType: strPtr("0x2::usdc::USDC"), Amount: strPtr("-50")},
-			{Address: &sender, CoinType: strPtr("0x2::weth::WETH"), Amount: strPtr("49")},
-			{Address: &validator, CoinType: strPtr("0x2::stake::STAKED_SUI"), Amount: strPtr("700")},
-		},
-	}
-
-	txs := s.convertTransactions(execTx, 100, 200)
-	require.NotEmpty(t, txs)
-
-	typesSeen := map[constant.TxType]typesFixture{}
-	for _, tx := range txs {
-		require.Contains(t, []constant.TxType{constant.TxTypeNativeTransfer, constant.TxTypeTokenTransfer}, tx.Type)
-		typesSeen[tx.Type] = typesFixture{
-			To:     tx.ToAddress,
-			Asset:  tx.AssetAddress,
-			Amount: tx.Amount,
-		}
-	}
-
-	require.Contains(t, typesSeen, constant.TxTypeNativeTransfer)
-	require.Contains(t, typesSeen, constant.TxTypeTokenTransfer)
-}
-
 func TestConvertTransactionsEmitsAllPositiveBalanceChanges(t *testing.T) {
 	t.Parallel()
 
@@ -212,7 +148,8 @@ func TestConvertTransactionsEmitsAllPositiveBalanceChanges(t *testing.T) {
 	r2 := "0xreceiver2"
 
 	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("multi-transfer"),
+		Digest:  strPtr("multi-transfer"),
+		Effects: suiSucceeded(),
 		Transaction: &v2.Transaction{
 			Sender: &sender,
 		},
@@ -247,7 +184,8 @@ func TestConvertTransactionsEmitsSameTokenMultiSend(t *testing.T) {
 	r2 := "0xreceiver2"
 
 	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("same-token-multi-send"),
+		Digest:  strPtr("same-token-multi-send"),
+		Effects: suiSucceeded(),
 		Transaction: &v2.Transaction{
 			Sender: &sender,
 		},
@@ -286,7 +224,8 @@ func TestConvertTransactionsInfersSenderFromBalanceChangesForSponsoredTransfer(t
 	receiver := "0xreceiver"
 
 	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("sponsored-transfer"),
+		Digest:  strPtr("sponsored-transfer"),
+		Effects: suiSucceeded(),
 		Transaction: &v2.Transaction{
 			Sender: &sponsor,
 		},
@@ -315,7 +254,8 @@ func TestConvertTransactionsKeepsMintToSenderBalanceChange(t *testing.T) {
 	sender := "0xsender"
 
 	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("mint-to-sender"),
+		Digest:  strPtr("mint-to-sender"),
+		Effects: suiSucceeded(),
 		Transaction: &v2.Transaction{
 			Sender: &sender,
 		},
@@ -332,198 +272,65 @@ func TestConvertTransactionsKeepsMintToSenderBalanceChange(t *testing.T) {
 	require.Equal(t, constant.TxTypeTokenTransfer, txs[0].Type)
 }
 
-func TestConvertTransactionsUsesMoveEventsForMovementSemantics(t *testing.T) {
+func TestConvertTransactionsCreditsOnlyBalanceChanges(t *testing.T) {
 	t.Parallel()
 
-	s := &SuiIndexer{
-		cfg: config.ChainConfig{InternalCode: "sui_mainnet"},
-	}
+	const usdc = "0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC"
+	sender, other := "0xa77ac", "0xbeef"
 
-	sender := "0xsender"
-	receiver := "0xreceiver"
-
-	mustStruct := func(m map[string]any) *structpb.Value {
-		v, err := structpb.NewValue(m)
+	event := func(eventType string, data map[string]any) *v2.Event {
+		v, err := structpb.NewValue(data)
 		require.NoError(t, err)
-		return v
+		return &v2.Event{EventType: &eventType, Json: v}
+	}
+	moveCall := func(pkg, module, function string) *v2.Command {
+		return &v2.Command{Command: &v2.Command_MoveCall{MoveCall: &v2.MoveCall{Package: &pkg, Module: &module, Function: &function}}}
 	}
 
+	s := &SuiIndexer{cfg: config.ChainConfig{InternalCode: "sui_mainnet"}}
 	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("event-digest"),
-		Transaction: &v2.Transaction{
-			Sender: &sender,
-		},
-		Events: &v2.TransactionEvents{
-			Events: []*v2.Event{
-				{
-					EventType: strPtr("0xswap::pool::SwapEvent"),
-					Json:      mustStruct(map[string]any{"amount": "42", "coinType": "0x2::usdc::USDC"}),
-				},
-				{
-					Module:    strPtr("router"),
-					EventType: strPtr("0xcetus::router::SwapExecutedEvent"),
-					Json:      mustStruct(map[string]any{"amount": "77", "coinType": "0x2::sui::SUI"}),
-				},
-				{
-					EventType: strPtr("0xtoken::wallet::Transfer"),
-					Json:      mustStruct(map[string]any{"from": sender, "to": receiver, "amount": "9", "coinType": "0x2::custom::COIN"}),
-				},
-			},
-		},
-	}
-
-	txs := s.convertTransactions(execTx, 1, 1)
-	require.NotEmpty(t, txs)
-
-	var foundSwapMovement bool
-	var foundTransferMovement bool
-	for _, tx := range txs {
-		require.Contains(t, []constant.TxType{constant.TxTypeNativeTransfer, constant.TxTypeTokenTransfer}, tx.Type)
-		if tx.ToAddress == receiver && tx.Amount == "9" && tx.AssetAddress == "0x2::custom::COIN" && tx.Type == constant.TxTypeTokenTransfer {
-			foundTransferMovement = true
-		}
-		if tx.ToAddress == sender && tx.Amount == "42" && tx.AssetAddress == "0x2::usdc::USDC" && tx.Type == constant.TxTypeTokenTransfer {
-			foundSwapMovement = true
-		}
-	}
-
-	require.True(t, foundSwapMovement)
-	require.True(t, foundTransferMovement)
-}
-
-func TestConvertTransactionsAssignsTransferIndexToEventTransactions(t *testing.T) {
-	t.Parallel()
-
-	s := &SuiIndexer{
-		cfg: config.ChainConfig{InternalCode: "sui_mainnet"},
-	}
-
-	sender := "0xsender"
-	receiverA := "0xreceivera"
-	receiverB := "0xreceiverb"
-
-	mustStruct := func(m map[string]any) *structpb.Value {
-		v, err := structpb.NewValue(m)
-		require.NoError(t, err)
-		return v
-	}
-
-	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("event-transfer-index"),
-		Transaction: &v2.Transaction{
-			Sender: &sender,
-		},
-		Events: &v2.TransactionEvents{
-			Events: []*v2.Event{
-				{
-					EventType: strPtr("0xtoken::wallet::Transfer"),
-					Json:      mustStruct(map[string]any{"from": sender, "to": receiverA, "amount": "9", "coinType": "0x2::custom::COIN"}),
-				},
-				{
-					EventType: strPtr("0xtoken::wallet::Transfer"),
-					Json:      mustStruct(map[string]any{"from": sender, "to": receiverB, "amount": "9", "coinType": "0x2::custom::COIN"}),
-				},
-			},
-		},
-	}
-
-	txs := s.convertTransactions(execTx, 1, 1)
-	require.Len(t, txs, 2)
-	assert.Equal(t, "event:0", txs[0].TransferIndex)
-	assert.Equal(t, "event:1", txs[1].TransferIndex)
-}
-
-func TestConvertTransactionsAssignsTransferIndexToMoveCallTransactions(t *testing.T) {
-	t.Parallel()
-
-	s := &SuiIndexer{
-		cfg: config.ChainConfig{InternalCode: "sui_mainnet"},
-	}
-
-	sender := "0xsender"
-
-	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("move-transfer-index"),
+		Digest:  strPtr("events-and-calls"),
+		Effects: suiSucceeded(),
 		Transaction: &v2.Transaction{
 			Sender: &sender,
 			Kind: &v2.TransactionKind{
 				Kind: txKindPtr(v2.TransactionKind_PROGRAMMABLE_TRANSACTION),
-				Data: &v2.TransactionKind_ProgrammableTransaction{
-					ProgrammableTransaction: &v2.ProgrammableTransaction{
-						Commands: []*v2.Command{
-							{Command: &v2.Command_MoveCall{MoveCall: &v2.MoveCall{
-								Package:  strPtr("0xswap"),
-								Module:   strPtr("pool"),
-								Function: strPtr("swap_exact_in"),
-							}}},
-							{Command: &v2.Command_MoveCall{MoveCall: &v2.MoveCall{
-								Package:  strPtr("0x3"),
-								Module:   strPtr("sui_system"),
-								Function: strPtr("request_add_stake"),
-							}}},
-						},
-					},
-				},
+				Data: &v2.TransactionKind_ProgrammableTransaction{ProgrammableTransaction: &v2.ProgrammableTransaction{
+					Commands: []*v2.Command{moveCall("0xe711", "pool", "swap"), moveCall("0x3", "sui_system", "request_withdraw_stake")},
+				}},
 			},
 		},
-		BalanceChanges: []*v2.BalanceChange{
-			{Address: &sender, CoinType: strPtr("0x2::sui::SUI"), Amount: strPtr("25")},
-		},
+		Events: &v2.TransactionEvents{Events: []*v2.Event{
+			event("0xe711::x::TransferEvil", map[string]any{"to": other, "amount": "1000", "coinType": usdc}),
+			event("0xe711::validator::StakingRequestEvent", map[string]any{"validator_address": other, "amount": "777"}),
+			event("0xe711::validator::UnstakeEvent", map[string]any{"amount": "777"}),
+			event("0xe711::x::SwapEvent", map[string]any{"amount": "1000", "coinType": usdc}),
+		}},
 	}
+	require.Empty(t, s.convertTransactions(execTx, 1, 1))
 
-	txs := s.convertTransactions(execTx, 1, 1)
-	var moveIndexes []string
-	for _, tx := range txs {
-		if strings.HasPrefix(tx.TransferIndex, "move:") {
-			moveIndexes = append(moveIndexes, tx.TransferIndex)
-		}
-	}
-
-	require.Equal(t, []string{"move:0", "move:1"}, moveIndexes)
-}
-
-func TestConvertTransactionsUsesValidatorEventsForStake(t *testing.T) {
-	t.Parallel()
-
-	s := &SuiIndexer{
-		cfg: config.ChainConfig{InternalCode: "sui_mainnet"},
-	}
-
-	sender := "0xsender"
-	validator := "0xvalidator"
-
-	mustStruct := func(m map[string]any) *structpb.Value {
-		v, err := structpb.NewValue(m)
-		require.NoError(t, err)
-		return v
-	}
-
-	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("stake-event-digest"),
-		Transaction: &v2.Transaction{
-			Sender: &sender,
-		},
-		Events: &v2.TransactionEvents{
-			Events: []*v2.Event{
-				{
-					Module:    strPtr("validator"),
-					EventType: strPtr("0x3::validator::StakingRequestEvent"),
-					Json: mustStruct(map[string]any{
-						"amount":            "13000000000",
-						"staker_address":    sender,
-						"validator_address": validator,
-					}),
-				},
-			},
-		},
-	}
-
+	execTx.BalanceChanges = []*v2.BalanceChange{{Address: &other, CoinType: strPtr(usdc), Amount: strPtr("42")}}
 	txs := s.convertTransactions(execTx, 1, 1)
 	require.Len(t, txs, 1)
-	require.Equal(t, constant.TxTypeNativeTransfer, txs[0].Type)
-	require.Equal(t, suiNativeCoinType, txs[0].AssetAddress)
-	require.Equal(t, "13000000000", txs[0].Amount)
-	require.Equal(t, validator, txs[0].ToAddress)
+	assert.Equal(t, other, txs[0].ToAddress)
+	assert.Equal(t, "42", txs[0].Amount)
+	assert.Equal(t, usdc, txs[0].AssetAddress)
+	assert.Equal(t, "balance:0", txs[0].TransferIndex)
+}
+
+func TestConvertTransactionsIgnoresFailedTransaction(t *testing.T) {
+	t.Parallel()
+
+	sender, failed := "0xsender", false
+	s := &SuiIndexer{cfg: config.ChainConfig{InternalCode: "sui_mainnet"}}
+	execTx := &v2.ExecutedTransaction{
+		Digest:         strPtr("failed"),
+		Transaction:    &v2.Transaction{Sender: &sender},
+		Effects:        &v2.TransactionEffects{Status: &v2.ExecutionStatus{Success: &failed}},
+		BalanceChanges: []*v2.BalanceChange{{Address: &sender, CoinType: strPtr(suiNativeCoinType), Amount: strPtr("5")}},
+	}
+
+	require.Empty(t, s.convertTransactions(execTx, 1, 1))
 }
 
 func TestConvertTransactionsIgnoresSystemEpochTransactions(t *testing.T) {
@@ -536,7 +343,8 @@ func TestConvertTransactionsIgnoresSystemEpochTransactions(t *testing.T) {
 	systemSender := "0x0000000000000000000000000000000000000000000000000000000000000000"
 
 	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("system-epoch-digest"),
+		Digest:  strPtr("system-epoch-digest"),
+		Effects: suiSucceeded(),
 		Transaction: &v2.Transaction{
 			Sender: &systemSender,
 		},
@@ -571,7 +379,8 @@ func TestConvertCheckpointSetsBlockHashOnTransactions(t *testing.T) {
 			},
 			Transactions: []*v2.ExecutedTransaction{
 				{
-					Digest: strPtr("tx-digest"),
+					Digest:  strPtr("tx-digest"),
+					Effects: suiSucceeded(),
 					Transaction: &v2.Transaction{
 						Sender: &sender,
 					},
@@ -584,28 +393,32 @@ func TestConvertCheckpointSetsBlockHashOnTransactions(t *testing.T) {
 		},
 	}
 
-	block := s.convertCheckpoint(cp)
-	require.NotNil(t, block)
+	block, err := s.convertCheckpoint(cp)
+	require.NoError(t, err)
 	require.Len(t, block.Transactions, 1)
 	require.Equal(t, digest, block.Transactions[0].BlockHash)
 }
 
-func TestClassifyMoveCallAvoidsGenericExchangeFalsePositive(t *testing.T) {
+func TestConvertCheckpointRejectsTransactionWithoutStatus(t *testing.T) {
 	t.Parallel()
 
-	mc := &v2.MoveCall{
-		Package:  strPtr("0xapp"),
-		Module:   strPtr("vault"),
-		Function: strPtr("exchange_rate_update"),
+	s := &SuiIndexer{cfg: config.ChainConfig{InternalCode: "sui_mainnet"}}
+	for name, effects := range map[string]*v2.TransactionEffects{
+		"no effects": nil,
+		"no status":  {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := s.convertCheckpoint(&sui.Checkpoint{Checkpoint: &v2.Checkpoint{
+				Transactions: []*v2.ExecutedTransaction{{Digest: strPtr("unknown"), Effects: effects}},
+			}})
+			require.ErrorContains(t, err, "tx unknown has no status")
+		})
 	}
-
-	require.Empty(t, classifyMoveCall(mc))
 }
 
-type typesFixture struct {
-	To     string
-	Asset  string
-	Amount string
+func suiSucceeded() *v2.TransactionEffects {
+	success := true
+	return &v2.TransactionEffects{Status: &v2.ExecutionStatus{Success: &success}}
 }
 
 func TestSuiMainnetFetchAndParseTransactions(t *testing.T) {

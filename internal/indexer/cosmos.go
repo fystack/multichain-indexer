@@ -26,7 +26,6 @@ import (
 var cosmosCoinRegexp = regexp.MustCompile(`^([0-9]+)([a-zA-Z0-9/._:-]+)$`)
 
 const (
-	cosmosIBCDenomPrefix   = "ibc/"
 	cosmosMicroDenomPrefix = "u"
 	cosmosMicroDenomScale  = 1_000_000
 
@@ -352,10 +351,10 @@ type cosmosTransferSource uint8
 const (
 	cosmosTransferSourceBank cosmosTransferSource = iota + 1
 	cosmosTransferSourceCW20
-	cosmosTransferSourcePacketRecv
 )
 
 func extractCosmosTransfers(events []cosmos.Event) []cosmosTransfer {
+	events = dropFailedCosmosPacketEvents(events)
 	transfers := make([]cosmosTransfer, 0)
 	ibcMsgTransferIndexes := extractCosmosIBCMsgTransferIndexes(events)
 	hasIBCTransferEvent := hasCosmosEventType(events, "ibc_transfer")
@@ -373,7 +372,6 @@ func extractCosmosTransfers(events []cosmos.Event) []cosmosTransfer {
 		)...,
 	)
 	transfers = append(transfers, extractCosmosCW20Transfers(events)...)
-	transfers = append(transfers, extractCosmosRecvPacketTransfers(events)...)
 	return dedupCosmosTransfers(transfers)
 }
 
@@ -386,8 +384,17 @@ func extractCosmosBankTransfers(
 ) []cosmosTransfer {
 	transfers := make([]cosmosTransfer, 0)
 
+	var packet cosmosPacketData
 	for _, event := range events {
-		if event.Type != "transfer" {
+		switch event.Type {
+		case "recv_packet":
+			packet, _ = parseCosmosPacketEvent(event)
+			continue
+		case "write_acknowledgement":
+			packet = cosmosPacketData{}
+			continue
+		case "transfer":
+		default:
 			continue
 		}
 
@@ -431,8 +438,13 @@ func extractCosmosBankTransfers(
 				) {
 					continue
 				}
+				sender := senders[i]
+				// The bank transfer proves the credit; the packet only names who sent it.
+				if packet.Sender != "" && packet.Receiver == recipients[i] && packet.Amount == coin.Amount {
+					sender = packet.Sender
+				}
 				transfers = append(transfers, cosmosTransfer{
-					sender:      senders[i],
+					sender:      sender,
 					recipient:   recipients[i],
 					amount:      coin.Amount,
 					denom:       coin.Denom,
@@ -475,80 +487,55 @@ type cosmosPacketData struct {
 	Sender   string `json:"sender"`
 }
 
-func extractCosmosRecvPacketTransfers(events []cosmos.Event) []cosmosTransfer {
-	transfers := make([]cosmosTransfer, 0)
-	ackByMsgIndex := extractCosmosAckStatusByMsgIndex(events)
-
+// ibc-go can emit events of a packet acknowledged with an error although its state changes were reverted.
+func dropFailedCosmosPacketEvents(events []cosmos.Event) []cosmos.Event {
+	kept := make([]cosmos.Event, 0, len(events))
+	openPacket, openAt := "", -1
 	for _, event := range events {
-		if event.Type != "recv_packet" {
-			continue
-		}
-
-		packetDataRaw := ""
-		packetDataHex := ""
-		msgIndex := ""
-		packetSrcPort := ""
-		packetSrcChannel := ""
-		packetDstPort := ""
-		packetDstChannel := ""
-
-		for _, attr := range event.Attributes {
-			key := strings.ToLower(strings.TrimSpace(decodeCosmosEventValue(attr.Key)))
-			value := strings.TrimSpace(decodeCosmosEventValue(attr.Value))
-			if value == "" {
-				continue
-			}
-
-			switch key {
-			case "packet_data":
-				packetDataRaw = value
-			case "packet_data_hex":
-				packetDataHex = value
-			case "packet_src_port":
-				packetSrcPort = value
-			case "packet_src_channel":
-				packetSrcChannel = value
-			case "packet_dst_port":
-				packetDstPort = value
-			case "packet_dst_channel":
-				packetDstChannel = value
-			case "msg_index":
-				msgIndex = value
+		switch event.Type {
+		case "recv_packet":
+			openPacket, openAt = cosmosPacketKey(event), len(kept)
+		case "write_acknowledgement":
+			if openAt >= 0 && cosmosPacketKey(event) == openPacket {
+				if isCosmosErrorAck(event) {
+					kept = kept[:openAt]
+				}
+				openAt = -1
 			}
 		}
-
-		packetData, ok := parseCosmosPacketData(packetDataRaw, packetDataHex)
-		if !ok {
-			continue
-		}
-
-		denom := strings.TrimSpace(packetData.Denom)
-		if ackSuccess, exists := ackByMsgIndex[msgIndex]; exists && !ackSuccess {
-			continue
-		}
-		denom = deriveCosmosRecvDenomFromPacket(
-			denom,
-			packetSrcPort,
-			packetSrcChannel,
-			packetDstPort,
-			packetDstChannel,
-		)
-
-		transfer := cosmosTransfer{
-			sender:    strings.TrimSpace(packetData.Sender),
-			recipient: strings.TrimSpace(packetData.Receiver),
-			amount:    strings.TrimSpace(packetData.Amount),
-			denom:     denom,
-			source:    cosmosTransferSourcePacketRecv,
-		}
-		if transfer.sender == "" || transfer.recipient == "" || transfer.amount == "" || transfer.denom == "" {
-			continue
-		}
-
-		transfers = append(transfers, transfer)
+		kept = append(kept, event)
 	}
+	return kept
+}
 
-	return transfers
+func cosmosPacketKey(event cosmos.Event) string {
+	attrs := cosmosEventAttributes(event)
+	return attrs["packet_dst_port"] + "/" + attrs["packet_dst_channel"] + "/" + attrs["packet_sequence"]
+}
+
+func isCosmosErrorAck(event cosmos.Event) bool {
+	attrs := cosmosEventAttributes(event)
+	ack := attrs["packet_ack"]
+	if decoded, err := hex.DecodeString(attrs["packet_ack_hex"]); ack == "" && err == nil {
+		ack = string(decoded)
+	}
+	return strings.Contains(strings.ToLower(ack), `"error"`)
+}
+
+func parseCosmosPacketEvent(event cosmos.Event) (cosmosPacketData, bool) {
+	attrs := cosmosEventAttributes(event)
+	return parseCosmosPacketData(attrs["packet_data"], attrs["packet_data_hex"])
+}
+
+func cosmosEventAttributes(event cosmos.Event) map[string]string {
+	attrs := make(map[string]string, len(event.Attributes))
+	for _, attr := range event.Attributes {
+		key := strings.ToLower(strings.TrimSpace(decodeCosmosEventValue(attr.Key)))
+		if value := strings.TrimSpace(decodeCosmosEventValue(attr.Value)); value != "" {
+			attrs[key] = value
+		}
+	}
+	return attrs
 }
 
 func extractCosmosIBCMsgTransferIndexes(events []cosmos.Event) map[string]struct{} {
@@ -589,7 +576,7 @@ func extractCosmosCW20Transfers(events []cosmos.Event) []cosmosTransfer {
 			continue
 		}
 
-		contractAddress := ""
+		var contractAddresses []string
 		action := ""
 		from := ""
 		to := ""
@@ -603,8 +590,8 @@ func extractCosmosCW20Transfers(events []cosmos.Event) []cosmosTransfer {
 			}
 
 			switch key {
-			case "_contract_address", "contract_address":
-				contractAddress = value
+			case "_contract_address":
+				contractAddresses = append(contractAddresses, value)
 			case "action":
 				action = strings.ToLower(value)
 			case "from", "owner":
@@ -622,7 +609,8 @@ func extractCosmosCW20Transfers(events []cosmos.Event) []cosmosTransfer {
 		}
 
 		amount = strings.TrimSpace(amount)
-		if contractAddress == "" || from == "" || to == "" || !isCosmosUintString(amount) {
+		// The chain adds _contract_address once; a second one was written by the contract itself.
+		if len(contractAddresses) != 1 || from == "" || to == "" || !isCosmosUintString(amount) {
 			continue
 		}
 		if action != "" && !isCW20TransferAction(action) {
@@ -633,7 +621,7 @@ func extractCosmosCW20Transfers(events []cosmos.Event) []cosmosTransfer {
 			sender:    from,
 			recipient: to,
 			amount:    amount,
-			denom:     contractAddress,
+			denom:     contractAddresses[0],
 			source:    cosmosTransferSourceCW20,
 		})
 	}
@@ -743,24 +731,7 @@ func extractCosmosSourceIBCDenoms(events []cosmos.Event) map[string]struct{} {
 				denoms[normalizeCosmosDenom(coin.Denom)] = struct{}{}
 			}
 		case "send_packet":
-			packetDataRaw := ""
-			packetDataHex := ""
-			for _, attr := range event.Attributes {
-				key := strings.ToLower(strings.TrimSpace(decodeCosmosEventValue(attr.Key)))
-				value := strings.TrimSpace(decodeCosmosEventValue(attr.Value))
-				if value == "" {
-					continue
-				}
-
-				switch key {
-				case "packet_data":
-					packetDataRaw = value
-				case "packet_data_hex":
-					packetDataHex = value
-				}
-			}
-
-			packetData, ok := parseCosmosPacketData(packetDataRaw, packetDataHex)
+			packetData, ok := parseCosmosPacketEvent(event)
 			if !ok {
 				continue
 			}
@@ -776,47 +747,6 @@ func extractCosmosSourceIBCDenoms(events []cosmos.Event) map[string]struct{} {
 
 func normalizeCosmosDenom(denom string) string {
 	return strings.ToLower(strings.TrimSpace(denom))
-}
-
-func extractCosmosAckStatusByMsgIndex(events []cosmos.Event) map[string]bool {
-	ackByMsgIndex := make(map[string]bool)
-
-	for _, event := range events {
-		if event.Type != "write_acknowledgement" {
-			continue
-		}
-
-		msgIndex := ""
-		packetAckRaw := ""
-		packetAckHex := ""
-
-		for _, attr := range event.Attributes {
-			key := strings.ToLower(strings.TrimSpace(decodeCosmosEventValue(attr.Key)))
-			value := strings.TrimSpace(decodeCosmosEventValue(attr.Value))
-			if value == "" {
-				continue
-			}
-
-			switch key {
-			case "msg_index":
-				msgIndex = value
-			case "packet_ack":
-				packetAckRaw = value
-			case "packet_ack_hex":
-				packetAckHex = value
-			}
-		}
-
-		if msgIndex == "" {
-			continue
-		}
-
-		if success, ok := parseCosmosPacketAckSuccess(packetAckRaw, packetAckHex); ok {
-			ackByMsgIndex[msgIndex] = success
-		}
-	}
-
-	return ackByMsgIndex
 }
 
 func parseCosmosPacketData(rawJSON, rawHex string) (cosmosPacketData, bool) {
@@ -840,84 +770,10 @@ func parseCosmosPacketData(rawJSON, rawHex string) (cosmosPacketData, bool) {
 	return data, true
 }
 
-func parseCosmosPacketAckSuccess(rawAck, rawAckHex string) (bool, bool) {
-	rawAck = strings.TrimSpace(rawAck)
-	if rawAck == "" && rawAckHex != "" {
-		decoded, err := hex.DecodeString(strings.TrimSpace(rawAckHex))
-		if err == nil {
-			rawAck = string(decoded)
-		}
-	}
-	if rawAck == "" {
-		return false, false
-	}
-
-	var packetAck map[string]any
-	if err := json.Unmarshal([]byte(rawAck), &packetAck); err == nil {
-		if _, hasError := packetAck["error"]; hasError {
-			return false, true
-		}
-		if _, hasResult := packetAck["result"]; hasResult {
-			return true, true
-		}
-	}
-
-	lower := strings.ToLower(rawAck)
-	if strings.Contains(lower, `"error"`) {
-		return false, true
-	}
-	if strings.Contains(lower, `"result"`) {
-		return true, true
-	}
-	return false, false
-}
-
-func deriveCosmosRecvDenomFromPacket(
-	packetDenom string,
-	packetSrcPort string,
-	packetSrcChannel string,
-	packetDstPort string,
-	packetDstChannel string,
-) string {
-	packetDenom = strings.TrimSpace(packetDenom)
-	if packetDenom == "" {
-		return ""
-	}
-	if strings.HasPrefix(strings.ToLower(packetDenom), cosmosIBCDenomPrefix) {
-		return packetDenom
-	}
-
-	trace := packetDenom
-	sourcePort := strings.TrimSpace(packetSrcPort)
-	sourceChannel := strings.TrimSpace(packetSrcChannel)
-	sourcePrefix := ""
-	if sourcePort != "" && sourceChannel != "" {
-		sourcePrefix = sourcePort + "/" + sourceChannel + "/"
-	}
-
-	if sourcePrefix != "" && strings.HasPrefix(trace, sourcePrefix) {
-		trace = strings.TrimPrefix(trace, sourcePrefix)
-	} else {
-		dstPort := strings.TrimSpace(packetDstPort)
-		dstChannel := strings.TrimSpace(packetDstChannel)
-		if dstPort != "" && dstChannel != "" {
-			trace = dstPort + "/" + dstChannel + "/" + trace
-		}
-	}
-
-	if !strings.Contains(trace, "/") {
-		return trace
-	}
-
-	sum := sha256.Sum256([]byte(trace))
-	return cosmosIBCDenomPrefix + strings.ToUpper(hex.EncodeToString(sum[:]))
-}
-
 func dedupCosmosTransfers(transfers []cosmosTransfer) []cosmosTransfer {
 	deduped := make([]cosmosTransfer, 0, len(transfers))
 	seenByExactKey := make(map[string]int)
 	seenByFlowKey := make(map[string]int)
-	seenByIBCReceivePair := make(map[string]int)
 
 	for _, transfer := range transfers {
 		exactKey := strings.ToLower(transfer.sender) + "|" +
@@ -932,10 +788,6 @@ func dedupCosmosTransfers(transfers []cosmosTransfer) []cosmosTransfer {
 			continue
 		}
 
-		// For IBC receive txs, chains often emit both:
-		// - bank transfer: escrow/module -> receiver
-		// - recv_packet: source sender -> receiver
-		// They represent the same credit flow and should be emitted once.
 		flowKey := strings.ToLower(transfer.recipient) + "|" + transfer.amount + "|" + transfer.denom
 		if idx, exists := seenByFlowKey[flowKey]; exists {
 			prev := deduped[idx]
@@ -947,44 +799,16 @@ func dedupCosmosTransfers(transfers []cosmosTransfer) []cosmosTransfer {
 			continue
 		}
 
-		// Additional dedup for destination-side IBC receive, where one tx may contain:
-		// - bank transfer (escrow/module -> user)
-		// - recv_packet transfer (source user -> user)
-		// Their denoms can differ (e.g. base denom vs packet denom trace), so match by
-		// recipient+amount and keep recv_packet as canonical.
-		ibcPairKey := strings.ToLower(transfer.recipient) + "|" + transfer.amount
-		if idx, exists := seenByIBCReceivePair[ibcPairKey]; exists {
-			prev := deduped[idx]
-			if isCosmosIBCReceiveDuplicatePair(prev.source, transfer.source) {
-				if cosmosTransferSourcePriority(transfer.source) > cosmosTransferSourcePriority(prev.source) {
-					delete(seenByExactKey, strings.ToLower(prev.sender)+"|"+strings.ToLower(prev.recipient)+"|"+prev.amount+"|"+prev.denom)
-					delete(seenByFlowKey, strings.ToLower(prev.recipient)+"|"+prev.amount+"|"+prev.denom)
-					deduped[idx] = transfer
-					seenByExactKey[exactKey] = idx
-					seenByFlowKey[flowKey] = idx
-				}
-				continue
-			}
-		}
-
 		seenByExactKey[exactKey] = len(deduped)
 		seenByFlowKey[flowKey] = len(deduped)
-		seenByIBCReceivePair[ibcPairKey] = len(deduped)
 		deduped = append(deduped, transfer)
 	}
 
 	return deduped
 }
 
-func isCosmosIBCReceiveDuplicatePair(sourceA, sourceB cosmosTransferSource) bool {
-	return (sourceA == cosmosTransferSourceBank && sourceB == cosmosTransferSourcePacketRecv) ||
-		(sourceA == cosmosTransferSourcePacketRecv && sourceB == cosmosTransferSourceBank)
-}
-
 func cosmosTransferSourcePriority(source cosmosTransferSource) int {
 	switch source {
-	case cosmosTransferSourcePacketRecv:
-		return 4
 	case cosmosTransferSourceCW20:
 		return 2
 	case cosmosTransferSourceBank:
