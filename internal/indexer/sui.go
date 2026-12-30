@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math/big"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,11 +31,7 @@ type SuiIndexer struct {
 
 const suiMistPerSUI = 1_000_000_000
 const suiNativeCoinType = "0x2::sui::SUI"
-const suiSystemPackage = "0x3"
 const suiZeroAddress = "0x0"
-const suiMoveCallStake = "stake"
-const suiMoveCallUnstake = "unstake"
-const suiMoveCallSwap = "swap"
 
 type suiBalanceDelta struct {
 	Address  string
@@ -48,14 +43,6 @@ func isSuiNativeCoinType(coinType string) bool {
 	coinType = strings.TrimSpace(coinType)
 	if coinType == "" {
 		return false
-	}
-
-	// Some nodes/serializers may return wrapped types (e.g. Coin<0x2::sui::SUI>).
-	if i := strings.Index(coinType, "<"); i >= 0 && strings.HasSuffix(coinType, ">") {
-		inner := strings.TrimSpace(coinType[i+1 : len(coinType)-1])
-		if isSuiNativeCoinType(inner) {
-			return true
-		}
 	}
 
 	parts := strings.Split(coinType, "::")
@@ -79,10 +66,6 @@ func normalizeSuiAddress(addr string) string {
 		hex = "0"
 	}
 	return "0x" + hex
-}
-
-func normalizeSuiIdentifier(v string) string {
-	return strings.ToLower(strings.TrimSpace(v))
 }
 
 func sameSuiAddress(a, b string) bool {
@@ -149,24 +132,6 @@ func parseSuiBalanceChanges(changes []*v2.BalanceChange) []suiBalanceDelta {
 	return deltas
 }
 
-func biggestPositiveDelta(deltas []suiBalanceDelta, skipAddr string) (suiBalanceDelta, bool) {
-	var best suiBalanceDelta
-	found := false
-	for _, delta := range deltas {
-		if skipAddr != "" && sameSuiAddress(delta.Address, skipAddr) {
-			continue
-		}
-		if delta.Amount.Sign() <= 0 {
-			continue
-		}
-		if !found || delta.Amount.Cmp(best.Amount) > 0 {
-			best = delta
-			found = true
-		}
-	}
-	return best, found
-}
-
 func biggestNegativeDeltaByCoinType(deltas []suiBalanceDelta, coinType string) (suiBalanceDelta, bool) {
 	var best suiBalanceDelta
 	found := false
@@ -182,178 +147,11 @@ func biggestNegativeDeltaByCoinType(deltas []suiBalanceDelta, coinType string) (
 	return best, found
 }
 
-func parseBigIntString(v string) (*big.Int, bool) {
-	v = strings.TrimSpace(v)
-	if v == "" {
-		return nil, false
-	}
-	n, ok := new(big.Int).SetString(v, 10)
-	return n, ok
-}
-
 func classifySuiTransferType(coinType string) (constant.TxType, string) {
 	if isSuiNativeCoinType(coinType) {
 		return constant.TxTypeNativeTransfer, suiNativeCoinType
 	}
 	return constant.TxTypeTokenTransfer, coinType
-}
-
-func normalizeSuiMovementType(tx *types.Transaction) {
-	if tx == nil {
-		return
-	}
-	tx.Type, tx.AssetAddress = classifySuiTransferType(tx.AssetAddress)
-}
-
-func eventJSONMap(evt *v2.Event) map[string]any {
-	if evt == nil || evt.GetJson() == nil {
-		return nil
-	}
-	raw := evt.GetJson().AsInterface()
-	m, _ := raw.(map[string]any)
-	return m
-}
-
-func jsonString(m map[string]any, keys ...string) string {
-	for _, key := range keys {
-		v, ok := m[key]
-		if !ok || v == nil {
-			continue
-		}
-		switch val := v.(type) {
-		case string:
-			return strings.TrimSpace(val)
-		case float64:
-			if val == float64(int64(val)) {
-				return strconv.FormatInt(int64(val), 10)
-			}
-		}
-	}
-	return ""
-}
-
-func eventAmountString(m map[string]any) string {
-	for _, key := range []string{"amount", "value", "qty"} {
-		if v := jsonString(m, key); v != "" {
-			if n, ok := parseBigIntString(v); ok {
-				return n.String()
-			}
-		}
-	}
-	return "0"
-}
-
-func eventCoinType(evt *v2.Event, m map[string]any) string {
-	if coinType := jsonString(m, "coinType", "coin_type", "type", "asset", "tokenType"); coinType != "" {
-		return coinType
-	}
-	eventType := evt.GetEventType()
-	if parts := strings.Split(eventType, "::"); len(parts) >= 3 {
-		return strings.Join(parts[:3], "::")
-	}
-	return ""
-}
-
-func isSuiSwapModule(module string) bool {
-	module = normalizeSuiIdentifier(module)
-	for _, keyword := range []string{"pool", "router", "amm", "clmm"} {
-		if strings.Contains(module, keyword) {
-			return true
-		}
-	}
-	return false
-}
-
-func isSuiSwapFunction(function string) bool {
-	function = normalizeSuiIdentifier(function)
-	for _, keyword := range []string{"swap", "swap_exact", "swap_x", "swap_y", "swap_a", "swap_b"} {
-		if strings.Contains(function, keyword) {
-			return true
-		}
-	}
-	return false
-}
-
-func isSuiSwapEvent(evt *v2.Event) bool {
-	if evt == nil {
-		return false
-	}
-	eventType := normalizeSuiIdentifier(evt.GetEventType())
-	module := normalizeSuiIdentifier(evt.GetModule())
-
-	switch {
-	case strings.Contains(eventType, "::swapevent"),
-		strings.Contains(eventType, "::swap_event"),
-		strings.Contains(eventType, "::swapexecutedevent"),
-		strings.Contains(eventType, "::swap_executed_event"),
-		strings.Contains(eventType, "::swapcompletedevent"),
-		strings.Contains(eventType, "::swap_completed_event"):
-		return true
-	case isSuiSwapModule(module):
-		return strings.Contains(eventType, "swap")
-	default:
-		return false
-	}
-}
-
-func isSuiValidatorStakeEvent(evt *v2.Event) bool {
-	if evt == nil {
-		return false
-	}
-	eventType := normalizeSuiIdentifier(evt.GetEventType())
-	module := normalizeSuiIdentifier(evt.GetModule())
-	return strings.Contains(eventType, "::validator::stakingrequestevent") ||
-		(module == "validator" && strings.Contains(eventType, "stakingrequest"))
-}
-
-func isSuiValidatorUnstakeEvent(evt *v2.Event) bool {
-	if evt == nil {
-		return false
-	}
-	eventType := normalizeSuiIdentifier(evt.GetEventType())
-	module := normalizeSuiIdentifier(evt.GetModule())
-	return (module == "validator" || strings.Contains(eventType, "::validator::")) &&
-		(strings.Contains(eventType, "withdrawstake") ||
-			strings.Contains(eventType, "unstake") ||
-			strings.Contains(eventType, "withdrawal"))
-}
-
-func commandSummary(tx *v2.Transaction) (moveCalls []*v2.MoveCall) {
-	if tx == nil || tx.GetKind() == nil {
-		return
-	}
-	pt := tx.GetKind().GetProgrammableTransaction()
-	if pt == nil {
-		return
-	}
-	for _, cmd := range pt.GetCommands() {
-		if cmd.GetMoveCall() != nil {
-			moveCalls = append(moveCalls, cmd.GetMoveCall())
-		}
-	}
-	return
-}
-
-func classifyMoveCall(mc *v2.MoveCall) string {
-	if mc == nil {
-		return ""
-	}
-	module := normalizeSuiIdentifier(mc.GetModule())
-	function := normalizeSuiIdentifier(mc.GetFunction())
-	pkg := normalizeSuiAddress(mc.GetPackage())
-
-	switch {
-	case pkg == suiSystemPackage && module == "sui_system" &&
-		(strings.Contains(function, "add_stake") || strings.Contains(function, "request_add_stake")):
-		return suiMoveCallStake
-	case pkg == suiSystemPackage && module == "sui_system" &&
-		(strings.Contains(function, "withdraw_stake") || strings.Contains(function, "request_withdraw_stake") || strings.Contains(function, "unstake")):
-		return suiMoveCallUnstake
-	case isSuiSwapModule(module) && isSuiSwapFunction(function):
-		return suiMoveCallSwap
-	default:
-		return ""
-	}
 }
 
 func uniqueTransactions(txs []types.Transaction) []types.Transaction {
@@ -401,7 +199,7 @@ func uniqueTransactions(txs []types.Transaction) []types.Transaction {
 	return out
 }
 
-func (s *SuiIndexer) transferTransactionsFromBalanceChanges(base types.Transaction, deltas []suiBalanceDelta) []types.Transaction {
+func transferTransactionsFromBalanceChanges(base types.Transaction, deltas []suiBalanceDelta) []types.Transaction {
 	out := make([]types.Transaction, 0, len(deltas))
 	for i, delta := range deltas {
 		if delta.Amount.Sign() <= 0 {
@@ -417,73 +215,6 @@ func (s *SuiIndexer) transferTransactionsFromBalanceChanges(base types.Transacti
 		tx.TransferIndex = fmt.Sprintf("balance:%d", i)
 		out = append(out, tx)
 	}
-	return out
-}
-
-func (s *SuiIndexer) eventTransactions(base types.Transaction, execTx *v2.ExecutedTransaction) []types.Transaction {
-	if execTx.GetEvents() == nil {
-		return nil
-	}
-
-	var out []types.Transaction
-	eventIdx := 0
-	for _, evt := range execTx.GetEvents().GetEvents() {
-		if evt == nil {
-			continue
-		}
-		eventType := normalizeSuiIdentifier(evt.GetEventType())
-		data := eventJSONMap(evt)
-
-		switch {
-		case isSuiValidatorStakeEvent(evt):
-			tx := base
-			tx.TransferIndex = fmt.Sprintf("event:%d", eventIdx)
-			tx.ToAddress = jsonString(data, "validator_address", "validator", "pool_id")
-			if tx.ToAddress == "" {
-				tx.ToAddress = base.FromAddress
-			}
-			tx.AssetAddress = suiNativeCoinType
-			tx.Amount = eventAmountString(data)
-			normalizeSuiMovementType(&tx)
-			out = append(out, tx)
-			eventIdx++
-		case isSuiValidatorUnstakeEvent(evt):
-			tx := base
-			tx.TransferIndex = fmt.Sprintf("event:%d", eventIdx)
-			tx.ToAddress = base.FromAddress
-			tx.AssetAddress = suiNativeCoinType
-			tx.Amount = eventAmountString(data)
-			normalizeSuiMovementType(&tx)
-			out = append(out, tx)
-			eventIdx++
-		case isSuiSwapEvent(evt):
-			tx := base
-			tx.TransferIndex = fmt.Sprintf("event:%d", eventIdx)
-			tx.ToAddress = base.FromAddress
-			tx.AssetAddress = eventCoinType(evt, data)
-			tx.Amount = eventAmountString(data)
-			normalizeSuiMovementType(&tx)
-			out = append(out, tx)
-			eventIdx++
-		case strings.Contains(eventType, "::transfer"):
-			tx := base
-			tx.TransferIndex = fmt.Sprintf("event:%d", eventIdx)
-			tx.FromAddress = jsonString(data, "from", "sender")
-			if tx.FromAddress == "" {
-				tx.FromAddress = base.FromAddress
-			}
-			tx.ToAddress = jsonString(data, "to", "recipient", "receiver", "owner")
-			if tx.ToAddress == "" {
-				continue
-			}
-			tx.AssetAddress = eventCoinType(evt, data)
-			tx.Amount = eventAmountString(data)
-			normalizeSuiMovementType(&tx)
-			out = append(out, tx)
-			eventIdx++
-		}
-	}
-
 	return out
 }
 
@@ -735,49 +466,15 @@ func (s *SuiIndexer) convertTransaction(execTx *v2.ExecutedTransaction, blockNum
 }
 
 func (s *SuiIndexer) convertTransactions(execTx *v2.ExecutedTransaction, blockNumber, blockTs uint64) []types.Transaction {
+	if status := execTx.GetEffects().GetStatus(); status != nil && !status.GetSuccess() {
+		return nil
+	}
 	base := makeSuiBaseTransaction(execTx, s.cfg.InternalCode, blockNumber, blockTs)
 	if base.FromAddress == "" || isSuiSystemSender(base.FromAddress) {
 		return nil
 	}
 
+	// Only balance changes prove a credit: any contract can emit events or be named like a swap.
 	deltas := parseSuiBalanceChanges(execTx.GetBalanceChanges())
-	var out []types.Transaction
-
-	out = append(out, s.transferTransactionsFromBalanceChanges(base, deltas)...)
-
-	moveCalls := commandSummary(execTx.GetTransaction())
-
-	moveIdx := 0
-	for _, mc := range moveCalls {
-		eventType := classifyMoveCall(mc)
-		if eventType == "" {
-			continue
-		}
-		tx := base
-		tx.TransferIndex = fmt.Sprintf("move:%d", moveIdx)
-		tx.ToAddress = base.FromAddress
-		tx.Amount = "0"
-
-		switch eventType {
-		case suiMoveCallSwap:
-			if delta, ok := biggestPositiveDelta(deltas, ""); ok {
-				tx.ToAddress = base.FromAddress
-				tx.Amount = delta.Amount.String()
-				tx.AssetAddress = delta.CoinType
-			}
-		case suiMoveCallStake, suiMoveCallUnstake:
-			if delta, ok := biggestPositiveDelta(deltas, ""); ok {
-				tx.AssetAddress = delta.CoinType
-				tx.Amount = delta.Amount.String()
-			}
-		}
-
-		normalizeSuiMovementType(&tx)
-		out = append(out, tx)
-		moveIdx++
-	}
-
-	out = append(out, s.eventTransactions(base, execTx)...)
-
-	return uniqueTransactions(out)
+	return uniqueTransactions(transferTransactionsFromBalanceChanges(base, deltas))
 }
