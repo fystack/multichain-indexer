@@ -171,6 +171,9 @@ func (t *TronIndexer) processBlock(
 	// Parse top-level contracts (TRX transfer, TRC10)
 	for _, rawTx := range tronBlock.Transactions {
 		info := infoByID[rawTx.TxID]
+		if len(rawTx.Ret) == 0 && info == nil {
+			return nil, fmt.Errorf("tron block %d (%s): tx %s has no result", block.Number, tronBlock.BlockID, rawTx.TxID)
+		}
 		if !rawTx.IsSuccessful() || (info != nil && !info.IsSuccessful()) {
 			logger.Debug("Skipping failed transaction", "txid", rawTx.TxID)
 			continue

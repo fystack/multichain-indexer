@@ -325,7 +325,7 @@ func (s *SuiIndexer) GetBlock(ctx context.Context, number uint64) (*types.Block,
 	if cp == nil {
 		return nil, fmt.Errorf("sui checkpoint %d not found", number)
 	}
-	return s.convertCheckpoint(cp), nil
+	return s.convertCheckpoint(cp)
 }
 
 // GetBlocks fetches a contiguous range of checkpoints.
@@ -430,12 +430,15 @@ func (s *SuiIndexer) IsHealthy() bool {
 }
 
 // convertCheckpoint maps a Sui checkpoint into the generic Block representation.
-func (s *SuiIndexer) convertCheckpoint(cp *sui.Checkpoint) *types.Block {
+func (s *SuiIndexer) convertCheckpoint(cp *sui.Checkpoint) (*types.Block, error) {
 	// Sui timestamps are typically in milliseconds.
 	ts := cp.TimestampMs() / 1000
 
 	txs := make([]types.Transaction, 0, len(cp.GetTransactions()))
 	for _, execTx := range cp.GetTransactions() {
+		if execTx.GetEffects().GetStatus() == nil {
+			return nil, fmt.Errorf("sui checkpoint %d: tx %s has no status", cp.SequenceNumber(), execTx.GetDigest())
+		}
 		for _, tx := range s.convertTransactions(execTx, cp.SequenceNumber(), ts) {
 			if tx.ToAddress == "" {
 				continue
@@ -454,7 +457,7 @@ func (s *SuiIndexer) convertCheckpoint(cp *sui.Checkpoint) *types.Block {
 		ParentHash:   cp.PreviousDigest(),
 		Timestamp:    ts,
 		Transactions: txs,
-	}
+	}, nil
 }
 
 func (s *SuiIndexer) convertTransaction(execTx *v2.ExecutedTransaction, blockNumber, blockTs uint64) types.Transaction {
@@ -466,7 +469,7 @@ func (s *SuiIndexer) convertTransaction(execTx *v2.ExecutedTransaction, blockNum
 }
 
 func (s *SuiIndexer) convertTransactions(execTx *v2.ExecutedTransaction, blockNumber, blockTs uint64) []types.Transaction {
-	if status := execTx.GetEffects().GetStatus(); status != nil && !status.GetSuccess() {
+	if !execTx.GetEffects().GetStatus().GetSuccess() {
 		return nil
 	}
 	base := makeSuiBaseTransaction(execTx, s.cfg.InternalCode, blockNumber, blockTs)

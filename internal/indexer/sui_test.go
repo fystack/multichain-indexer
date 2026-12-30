@@ -79,7 +79,8 @@ func TestConvertTransactionClassifiesNativeSuiTransfer(t *testing.T) {
 	to := "0x476268833af5d2280a1f31bc4a2787cbb37b71f89cb9cbee6662c44fa3091838"
 
 	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("GMaQqzDioYJHQFseziR6xvWvAvuKaoPUWz3hCrXKhBYs"),
+		Digest:  strPtr("GMaQqzDioYJHQFseziR6xvWvAvuKaoPUWz3hCrXKhBYs"),
+		Effects: suiSucceeded(),
 		Transaction: &v2.Transaction{
 			Sender: &from,
 		},
@@ -115,7 +116,8 @@ func TestConvertTransactionClassifiesTokenTransfer(t *testing.T) {
 	to := "0xreceiver"
 
 	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("digest"),
+		Digest:  strPtr("digest"),
+		Effects: suiSucceeded(),
 		Transaction: &v2.Transaction{
 			Sender: &from,
 		},
@@ -146,7 +148,8 @@ func TestConvertTransactionsEmitsAllPositiveBalanceChanges(t *testing.T) {
 	r2 := "0xreceiver2"
 
 	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("multi-transfer"),
+		Digest:  strPtr("multi-transfer"),
+		Effects: suiSucceeded(),
 		Transaction: &v2.Transaction{
 			Sender: &sender,
 		},
@@ -181,7 +184,8 @@ func TestConvertTransactionsEmitsSameTokenMultiSend(t *testing.T) {
 	r2 := "0xreceiver2"
 
 	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("same-token-multi-send"),
+		Digest:  strPtr("same-token-multi-send"),
+		Effects: suiSucceeded(),
 		Transaction: &v2.Transaction{
 			Sender: &sender,
 		},
@@ -220,7 +224,8 @@ func TestConvertTransactionsInfersSenderFromBalanceChangesForSponsoredTransfer(t
 	receiver := "0xreceiver"
 
 	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("sponsored-transfer"),
+		Digest:  strPtr("sponsored-transfer"),
+		Effects: suiSucceeded(),
 		Transaction: &v2.Transaction{
 			Sender: &sponsor,
 		},
@@ -249,7 +254,8 @@ func TestConvertTransactionsKeepsMintToSenderBalanceChange(t *testing.T) {
 	sender := "0xsender"
 
 	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("mint-to-sender"),
+		Digest:  strPtr("mint-to-sender"),
+		Effects: suiSucceeded(),
 		Transaction: &v2.Transaction{
 			Sender: &sender,
 		},
@@ -283,7 +289,8 @@ func TestConvertTransactionsCreditsOnlyBalanceChanges(t *testing.T) {
 
 	s := &SuiIndexer{cfg: config.ChainConfig{InternalCode: "sui_mainnet"}}
 	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("events-and-calls"),
+		Digest:  strPtr("events-and-calls"),
+		Effects: suiSucceeded(),
 		Transaction: &v2.Transaction{
 			Sender: &sender,
 			Kind: &v2.TransactionKind{
@@ -336,7 +343,8 @@ func TestConvertTransactionsIgnoresSystemEpochTransactions(t *testing.T) {
 	systemSender := "0x0000000000000000000000000000000000000000000000000000000000000000"
 
 	execTx := &v2.ExecutedTransaction{
-		Digest: strPtr("system-epoch-digest"),
+		Digest:  strPtr("system-epoch-digest"),
+		Effects: suiSucceeded(),
 		Transaction: &v2.Transaction{
 			Sender: &systemSender,
 		},
@@ -371,7 +379,8 @@ func TestConvertCheckpointSetsBlockHashOnTransactions(t *testing.T) {
 			},
 			Transactions: []*v2.ExecutedTransaction{
 				{
-					Digest: strPtr("tx-digest"),
+					Digest:  strPtr("tx-digest"),
+					Effects: suiSucceeded(),
 					Transaction: &v2.Transaction{
 						Sender: &sender,
 					},
@@ -384,10 +393,32 @@ func TestConvertCheckpointSetsBlockHashOnTransactions(t *testing.T) {
 		},
 	}
 
-	block := s.convertCheckpoint(cp)
-	require.NotNil(t, block)
+	block, err := s.convertCheckpoint(cp)
+	require.NoError(t, err)
 	require.Len(t, block.Transactions, 1)
 	require.Equal(t, digest, block.Transactions[0].BlockHash)
+}
+
+func TestConvertCheckpointRejectsTransactionWithoutStatus(t *testing.T) {
+	t.Parallel()
+
+	s := &SuiIndexer{cfg: config.ChainConfig{InternalCode: "sui_mainnet"}}
+	for name, effects := range map[string]*v2.TransactionEffects{
+		"no effects": nil,
+		"no status":  {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := s.convertCheckpoint(&sui.Checkpoint{Checkpoint: &v2.Checkpoint{
+				Transactions: []*v2.ExecutedTransaction{{Digest: strPtr("unknown"), Effects: effects}},
+			}})
+			require.ErrorContains(t, err, "tx unknown has no status")
+		})
+	}
+}
+
+func suiSucceeded() *v2.TransactionEffects {
+	success := true
+	return &v2.TransactionEffects{Status: &v2.ExecutionStatus{Success: &success}}
 }
 
 func TestSuiMainnetFetchAndParseTransactions(t *testing.T) {

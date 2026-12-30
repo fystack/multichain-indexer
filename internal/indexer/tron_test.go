@@ -230,3 +230,11 @@ func TestTronProcessBlock_SkipsFailedTransactions(t *testing.T) {
 		})
 	}
 }
+
+func TestTronProcessBlock_RejectsTransactionWithoutResult(t *testing.T) {
+	block, _ := loadTronMainnetFixture(t)
+	block.Transactions[0].Ret = nil
+
+	_, err := newTestTronIndexer(tronMainnetTo).processBlock(block, nil)
+	require.ErrorContains(t, err, "has no result")
+}
