@@ -37,6 +37,5 @@ type TonAPI interface {
 		ownerAddress string,
 	) (wallet string, err error)
 	ResolveJettonWalletData(ctx context.Context, jettonWallet string) (owner string, master string, err error)
-	ResolveJettonMasterAddress(ctx context.Context, jettonWallet string) (string, error)
 	Close() error
 }

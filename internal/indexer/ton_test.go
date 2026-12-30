@@ -235,6 +235,8 @@ func TestTonParseJettonTransferWithDeDustForwardPayload(t *testing.T) {
 		jettonMasterByWallet: map[string]string{
 			jettonWallet.StringRaw(): master.StringRaw(),
 		},
+		jettonOwnerByWallet: map[string]string{jettonWallet.StringRaw(): user.StringRaw()},
+		jettonWalletByPair:  map[string]string{master.StringRaw() + "|" + user.StringRaw(): jettonWallet.StringRaw()},
 	}
 	idx := NewTonIndexer("ton_mainnet", config.ChainConfig{InternalCode: "TON_MAINNET"}, api, nil, nil)
 
@@ -245,7 +247,8 @@ func TestTonParseJettonTransferWithDeDustForwardPayload(t *testing.T) {
 		testJettonTransferBody(77, 500, recipient, user, cell.BeginCell().MustStoreUInt(tonDeDustJettonSwapOpcode, 32).EndCell()),
 	)
 
-	got := idx.parseMatchedTransactions(context.Background(), tx)
+	got, err := idx.parseMatchedTransactions(context.Background(), tx)
+	require.NoError(t, err)
 	require.Len(t, got, 1)
 	assert.Equal(t, constant.TxTypeTokenTransfer, got[0].Type)
 	assert.Equal(t, "dedust", got[0].GetMetadataString("protocol"))
@@ -264,7 +267,8 @@ func TestTonParseJettonExcessesAsNativeRefund(t *testing.T) {
 	idx := NewTonIndexer("ton_mainnet", config.ChainConfig{InternalCode: "TON_MAINNET"}, &tonAPIStub{}, nil, nil)
 	tx := testTONInboundTx(router, user, 12, testOpcodeWithQueryBody(tonJettonExcessesOpcode, 42))
 
-	got := idx.parseMatchedTransactions(context.Background(), tx)
+	got, err := idx.parseMatchedTransactions(context.Background(), tx)
+	require.NoError(t, err)
 	require.Len(t, got, 1)
 	assert.Equal(t, constant.TxTypeNativeTransfer, got[0].Type)
 	assert.Equal(t, "excesses", got[0].GetMetadataString("subtype"))
@@ -286,11 +290,13 @@ func TestTonParseJettonBurn(t *testing.T) {
 		jettonOwnerByWallet: map[string]string{
 			jettonWallet.StringRaw(): user.StringRaw(),
 		},
+		jettonWalletByPair: map[string]string{master.StringRaw() + "|" + user.StringRaw(): jettonWallet.StringRaw()},
 	}
 	idx := NewTonIndexer("ton_mainnet", config.ChainConfig{InternalCode: "TON_MAINNET"}, api, nil, nil)
 	tx := testTONInboundTx(user, jettonWallet, 1, testJettonBurnBody(91, 700, user))
 
-	got := idx.parseMatchedTransactions(context.Background(), tx)
+	got, err := idx.parseMatchedTransactions(context.Background(), tx)
+	require.NoError(t, err)
 	require.Len(t, got, 1)
 	assert.Equal(t, constant.TxTypeTokenTransfer, got[0].Type)
 	assert.Equal(t, "burn", got[0].GetMetadataString("subtype"))
@@ -321,20 +327,17 @@ func TestTonGetBlockSetsBlockHashOnTransactions(t *testing.T) {
 	}
 }
 
-func TestTonCorrelateJettonTransferFlow(t *testing.T) {
+func TestTonCorrelateKeepsTransfersSharingQueryID(t *testing.T) {
 	t.Parallel()
 
 	idx := NewTonIndexer("ton_mainnet", config.ChainConfig{InternalCode: "TON_MAINNET"}, &tonAPIStub{}, nil, nil)
-	flowID := "q:100|token_transfer|jetton|sender|receiver|"
 	group := []types.Transaction{
-		{TxHash: "a", Type: constant.TxTypeTokenTransfer, FromAddress: "sender", ToAddress: "receiver", AssetAddress: "jetton", Amount: "100", Metadata: map[string]any{"subtype": "transfer", "flow_id": flowID}},
-		{TxHash: "b", Type: constant.TxTypeTokenTransfer, FromAddress: "sender", ToAddress: "receiver", AssetAddress: "jetton", Amount: "100", Metadata: map[string]any{"subtype": "internal_transfer", "flow_id": flowID}},
-		{TxHash: "c", Type: constant.TxTypeTokenTransfer, FromAddress: "sender", ToAddress: "receiver", AssetAddress: "jetton", Amount: "100", Metadata: map[string]any{"subtype": "transfer_notification", "flow_id": flowID}},
+		{TxHash: "a", Type: constant.TxTypeTokenTransfer, FromAddress: "x", ToAddress: "wallet1", AssetAddress: "jetton", Amount: "100", Metadata: map[string]any{"subtype": "internal_transfer", "flow_id": "q:7"}},
+		{TxHash: "b", Type: constant.TxTypeTokenTransfer, FromAddress: "y", ToAddress: "wallet2", AssetAddress: "jetton", Amount: "100", Metadata: map[string]any{"subtype": "internal_transfer", "flow_id": "q:7"}},
+		{TxHash: "c", Type: constant.TxTypeTokenTransfer, FromAddress: "wallet1", ToAddress: "z", AssetAddress: "jetton", Amount: "5", Metadata: map[string]any{"subtype": "transfer", "flow_id": "q:7"}},
 	}
 
-	got := idx.correlateTONTransactions(group)
-	require.Len(t, got, 1)
-	assert.Equal(t, "transfer", got[0].GetMetadataString("subtype"))
+	require.Len(t, idx.correlateTONTransactions(group), 3)
 }
 
 func TestTonCorrelateTokenRefundFlow(t *testing.T) {
@@ -348,9 +351,9 @@ func TestTonCorrelateTokenRefundFlow(t *testing.T) {
 	}
 
 	got := idx.correlateTONTransactions(group)
-	require.Len(t, got, 1)
-	assert.Equal(t, constant.TxTypeTokenTransfer, got[0].Type)
-	assert.Equal(t, "refund", got[0].GetMetadataString("subtype"))
+	require.Len(t, got, 2)
+	subtypes := []string{got[0].GetMetadataString("subtype"), got[1].GetMetadataString("subtype")}
+	assert.ElementsMatch(t, []string{"transfer", "refund"}, subtypes)
 }
 
 func TestTonCorrelateSwapFlow(t *testing.T) {
@@ -491,7 +494,8 @@ func TestTonMainnetFetchAndParseTransactions(t *testing.T) {
 			require.NoError(t, err, "should fetch real TON tx from account history")
 			require.NotNil(t, tx)
 
-			parsed := idx.parseMatchedTransactions(ctx, tx)
+			parsed, err := idx.parseMatchedTransactions(ctx, tx)
+			require.NoError(t, err)
 			require.NotEmpty(t, parsed, "should classify at least one semantic movement from mainnet tx")
 
 			found := false
@@ -635,17 +639,6 @@ func (s *tonAPIStub) ResolveJettonWalletData(_ context.Context, wallet string) (
 		return "", "", fmt.Errorf("wallet data not found")
 	}
 	return owner, master, nil
-}
-
-func (s *tonAPIStub) ResolveJettonMasterAddress(_ context.Context, wallet string) (string, error) {
-	if s.jettonMasterByWallet == nil {
-		return "", fmt.Errorf("not implemented in test")
-	}
-	master := s.jettonMasterByWallet[wallet]
-	if master == "" {
-		return "", fmt.Errorf("master not found")
-	}
-	return master, nil
 }
 
 func (s *tonAPIStub) Close() error { return nil }
@@ -810,6 +803,7 @@ func testTONInboundTx(src, dst *address.Address, amountTON uint64, body *cell.Ce
 				},
 			},
 		},
+		Description: tlb.TransactionDescriptionOrdinary{},
 		TotalFees: tlb.CurrencyCollection{
 			Coins: tlb.MustFromTON("0.01"),
 		},

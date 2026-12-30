@@ -14,13 +14,12 @@ import (
 )
 
 const (
-	tonJettonExcessesOpcode         uint64 = 0xd53276db
-	tonJettonBurnOpcode             uint64 = 0x595f07bc
-	tonJettonBurnNotificationOpcode uint64 = 0x7bdd97de
-	tonDeDustNativeSwapOpcode       uint64 = 0xea06185d
-	tonDeDustJettonSwapOpcode       uint64 = 0xe3a0d482
-	tonStonfiSwapV1Opcode           uint64 = 0x25938561
-	tonStonfiSwapV2Opcode           uint64 = 0x6664de2a
+	tonJettonExcessesOpcode   uint64 = 0xd53276db
+	tonJettonBurnOpcode       uint64 = 0x595f07bc
+	tonDeDustNativeSwapOpcode uint64 = 0xea06185d
+	tonDeDustJettonSwapOpcode uint64 = 0xe3a0d482
+	tonStonfiSwapV1Opcode     uint64 = 0x25938561
+	tonStonfiSwapV2Opcode     uint64 = 0x6664de2a
 )
 
 type tonFlowEnvelope struct {
@@ -64,20 +63,14 @@ func (t *TonIndexer) correlateTONFlow(group []types.Transaction) []types.Transac
 		return strings.Compare(a.GetMetadataString("subtype"), b.GetMetadataString("subtype"))
 	})
 
-	if swap := correlateTONSwapFlow(group); len(swap) > 0 {
-		return swap
+	// Query IDs are chosen by senders and can collide, so correlation only labels transfers and never drops one.
+	if !labelTONSwapFlow(group) {
+		labelTONTokenRefundFlow(group)
 	}
-	if refund := correlateTONTokenRefundFlow(group); len(refund) > 0 {
-		return refund
-	}
-	if transfer := correlateTONJettonTransferFlow(group); len(transfer) > 0 {
-		return transfer
-	}
-
 	return group
 }
 
-func correlateTONSwapFlow(group []types.Transaction) []types.Transaction {
+func labelTONSwapFlow(group []types.Transaction) bool {
 	var (
 		swapRequest *types.Transaction
 		swapOut     *types.Transaction
@@ -95,7 +88,7 @@ func correlateTONSwapFlow(group []types.Transaction) []types.Transaction {
 		}
 	}
 	if swapRequest == nil {
-		return nil
+		return false
 	}
 
 	for i := range group {
@@ -119,21 +112,17 @@ func correlateTONSwapFlow(group []types.Transaction) []types.Transaction {
 		break
 	}
 	if swapOut == nil {
-		return nil
+		return false
 	}
 
-	inTx := *swapRequest
-
-	outTx := *swapOut
-	outTx.SetMetadataString("protocol", swapRequest.GetMetadataString("protocol"))
-	if outTx.GetMetadataString("subtype") == "" {
-		outTx.SetMetadataString("subtype", swapRequest.GetMetadataString("subtype"))
+	swapOut.SetMetadataString("protocol", swapRequest.GetMetadataString("protocol"))
+	if swapOut.GetMetadataString("subtype") == "" {
+		swapOut.SetMetadataString("subtype", swapRequest.GetMetadataString("subtype"))
 	}
-
-	return []types.Transaction{inTx, outTx}
+	return true
 }
 
-func correlateTONTokenRefundFlow(group []types.Transaction) []types.Transaction {
+func labelTONTokenRefundFlow(group []types.Transaction) {
 	var outbound *types.Transaction
 	for i := range group {
 		tx := &group[i]
@@ -144,7 +133,7 @@ func correlateTONTokenRefundFlow(group []types.Transaction) []types.Transaction 
 		break
 	}
 	if outbound == nil {
-		return nil
+		return
 	}
 
 	for i := range group {
@@ -161,60 +150,11 @@ func correlateTONTokenRefundFlow(group []types.Transaction) []types.Transaction 
 		if tx.AssetAddress != outbound.AssetAddress {
 			continue
 		}
-		refund := *tx
-		refund.SetMetadataString("subtype", "refund")
-		refund.SetMetadataString("related_address", outbound.ToAddress)
-		refund.SetMetadataString("protocol", outbound.GetMetadataString("protocol"))
-		return []types.Transaction{refund}
+		tx.SetMetadataString("subtype", "refund")
+		tx.SetMetadataString("related_address", outbound.ToAddress)
+		tx.SetMetadataString("protocol", outbound.GetMetadataString("protocol"))
+		return
 	}
-	return nil
-}
-
-func correlateTONJettonTransferFlow(group []types.Transaction) []types.Transaction {
-	var (
-		transfer     *types.Transaction
-		notification *types.Transaction
-		internal     *types.Transaction
-		others       []types.Transaction
-	)
-
-	for i := range group {
-		tx := &group[i]
-		switch tx.GetMetadataString("subtype") {
-		case "transfer":
-			if transfer == nil {
-				transfer = tx
-				continue
-			}
-		case "transfer_notification":
-			if notification == nil {
-				notification = tx
-				continue
-			}
-		case "internal_transfer":
-			if internal == nil {
-				internal = tx
-				continue
-			}
-		}
-		others = append(others, *tx)
-	}
-
-	var primary *types.Transaction
-	switch {
-	case transfer != nil:
-		primary = transfer
-	case notification != nil:
-		primary = notification
-	case internal != nil:
-		primary = internal
-	default:
-		return nil
-	}
-
-	out := []types.Transaction{*primary}
-	out = append(out, others...)
-	return out
 }
 
 func buildTONFlowID(queryID uint64, tx types.Transaction) string {
@@ -418,36 +358,6 @@ func parseJettonBurnBody(msg *tlb.InternalMessage) (queryID uint64, amount strin
 	}
 
 	return queryID, jettonAmount.String(), responseDestination, true
-}
-
-func parseJettonBurnNotificationBody(msg *tlb.InternalMessage) (queryID uint64, amount string, owner *address.Address, responseDestination *address.Address, ok bool) {
-	if msg == nil || msg.Body == nil {
-		return 0, "", nil, nil, false
-	}
-
-	bodySlice := msg.Body.BeginParse()
-	if _, err := bodySlice.LoadUInt(32); err != nil {
-		return 0, "", nil, nil, false
-	}
-	queryID, err := bodySlice.LoadUInt(64)
-	if err != nil {
-		return 0, "", nil, nil, false
-	}
-
-	jettonAmount, err := bodySlice.LoadVarUInt(16)
-	if err != nil {
-		return 0, "", nil, nil, false
-	}
-
-	owner, err = bodySlice.LoadAddr()
-	if err != nil {
-		return 0, "", nil, nil, false
-	}
-	responseDestination, err = bodySlice.LoadAddr()
-	if err != nil {
-		return 0, "", nil, nil, false
-	}
-	return queryID, jettonAmount.String(), owner, responseDestination, true
 }
 
 func nativeTONAmount(msg *tlb.InternalMessage) string {
