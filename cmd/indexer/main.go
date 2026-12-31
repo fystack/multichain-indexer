@@ -17,6 +17,7 @@ import (
 	"github.com/fystack/multichain-indexer/internal/worker"
 	"github.com/fystack/multichain-indexer/pkg/addressbloomfilter"
 	"github.com/fystack/multichain-indexer/pkg/common/config"
+	"github.com/fystack/multichain-indexer/pkg/common/enum"
 	"github.com/fystack/multichain-indexer/pkg/common/logger"
 	"github.com/fystack/multichain-indexer/pkg/events"
 	"github.com/fystack/multichain-indexer/pkg/infra"
@@ -82,26 +83,22 @@ func runIndexer(chains []string, configPath string, debug, manual, catchup, from
 	logger.Info("Config loaded", "environment", cfg.Environment)
 
 	services := cfg.Services
-	// start redis
-	logger.Info(
-		"Connecting to redis",
-		"url",
-		services.Redis.URL,
-		"environment",
-		cfg.Environment,
-		"mtls",
-		services.Redis.MTLS,
-	)
-	redisClient, err := infra.NewRedisClient(
-		services.Redis.URL,
-		services.Redis.Password,
-		string(cfg.Environment),
-		services.Redis.MTLS,
-	)
-	if err != nil {
-		logger.Fatal("Create redis client failed", "err", err)
+	// Redis is optional (self-host), except for the parts that keep their state in it.
+	var redisClient infra.RedisClient
+	if services.Redis.URL != "" {
+		logger.Info("Connecting to redis", "url", services.Redis.URL, "environment", cfg.Environment, "mtls", services.Redis.MTLS)
+		redisClient, err = infra.NewRedisClient(services.Redis.URL, services.Redis.Password, string(cfg.Environment), services.Redis.MTLS)
+		if err != nil {
+			logger.Fatal("Create redis client failed", "err", err)
+		}
+		logger.Info("Redis connection established")
+	} else if services.Bloomfilter != nil && services.Bloomfilter.Type == enum.BFBackendRedis {
+		logger.Fatal("services.redis.url is required when bloomfilter.type is redis")
+	} else if manual || services.Worker.Manual.Enabled {
+		logger.Fatal("services.redis.url is required for the manual worker")
+	} else {
+		logger.Info("Redis skipped - not configured")
 	}
-	logger.Info("Redis connection established")
 
 	// start db (optional)
 	var db *gorm.DB
@@ -116,33 +113,18 @@ func runIndexer(chains []string, configPath string, debug, manual, catchup, from
 	}
 
 	// start kvstore
-	logger.Info("Connecting to kvstore", "url", services.KVS.Consul.Address)
+	logger.Info("Opening kvstore", "type", services.KVS.Type)
 	kvstore, err := kvstore.NewFromConfig(services.KVS)
 	if err != nil {
 		logger.Fatal("Create kvstore failed", "err", err)
 	}
 	defer kvstore.Close()
 
-	logger.Info("Connecting to NATS", "url", services.Nats.URL)
-	natsConn, err := infra.GetNATSConnection(services.Nats, string(cfg.Environment))
+	emitter, closeEmitter, err := newEmitter(services, string(cfg.Environment), db)
 	if err != nil {
-		logger.Fatal("Create NATS connection failed", "err", err)
+		logger.Fatal("Create event emitter failed", "err", err)
 	}
-	defer natsConn.Close()
-	logger.Info("NATS connection established")
-
-	eventQueueManager := infra.NewNATsMessageQueueManager("transfer", []string{
-		"transfer.event.*",
-	}, natsConn)
-	eventQueue := eventQueueManager.NewMessageQueue("dispatch")
-
-	utxoQueueManager := infra.NewNATsMessageQueueManager("utxo", []string{
-		"utxo.event.*",
-	}, natsConn)
-	utxoQueue := utxoQueueManager.NewMessageQueue("dispatch")
-
-	emitter := events.NewEmitter(eventQueue, utxoQueue, services.Nats.SubjectPrefix)
-	defer emitter.Close()
+	defer closeEmitter()
 
 	// If no chains specified, use all configured chains
 	if len(chains) == 0 {
@@ -234,6 +216,34 @@ func runIndexer(chains []string, configPath string, debug, manual, catchup, from
 	}
 
 	logger.Info("Indexer stopped gracefully")
+}
+
+// newEmitter publishes to NATS when it is configured; without it (self-host) events go to the indexer_events table.
+func newEmitter(services config.Services, environment string, db *gorm.DB) (events.Emitter, func(), error) {
+	if services.Nats.URL == "" {
+		if db == nil {
+			return nil, nil, fmt.Errorf("services.database.url is required when services.nats.url is empty")
+		}
+		logger.Info("NATS skipped - writing events to Postgres table indexer_events")
+		emitter, err := events.NewPostgresEmitter(db)
+		if err != nil {
+			return nil, nil, err
+		}
+		return emitter, emitter.Close, nil
+	}
+	logger.Info("Connecting to NATS", "url", services.Nats.URL)
+	natsConn, err := infra.GetNATSConnection(services.Nats, environment)
+	if err != nil {
+		return nil, nil, err
+	}
+	logger.Info("NATS connection established")
+	eventQueue := infra.NewNATsMessageQueueManager("transfer", []string{"transfer.event.*"}, natsConn).NewMessageQueue("dispatch")
+	utxoQueue := infra.NewNATsMessageQueueManager("utxo", []string{"utxo.event.*"}, natsConn).NewMessageQueue("dispatch")
+	emitter := events.NewEmitter(eventQueue, utxoQueue, services.Nats.SubjectPrefix)
+	return emitter, func() {
+		emitter.Close()
+		natsConn.Close()
+	}, nil
 }
 
 type HealthResponse struct {
