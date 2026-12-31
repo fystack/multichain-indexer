@@ -564,6 +564,10 @@ func main() {
 
 ---
 
+## Self-host mode (Postgres only)
+
+Leave `services.nats.url` and `services.redis.url` empty, set `services.database.url`, use `kvstore.type: badger` and `bloomfilter.type: in_memory` with `sync.enabled: true`. Matched transfers are then written to the `indexer_events` table (created on start) instead of NATS; consumers poll it by `id`. Watched addresses come from `wallet_addresses`. See `configs/config.selfhost.example.yaml`.
+
 ## Contributing
 
 Contributions are welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.

@@ -1,0 +1,69 @@
+# Self-host mode: Postgres and RPC only. No NATS (events go to the indexer_events table),
+# no Redis (in-memory bloom filter, synced from wallet_addresses), no Consul (Badger on local disk).
+env: "production"
+version: "1.0.0"
+
+logging:
+  mode: "stdout"
+  format: "json"
+
+defaults:
+  enabled: false
+  from_latest: true
+  poll_interval: "2s"
+  reorg_rollback_window: 20
+  client:
+    timeout: "20s"
+    max_retries: 3
+    retry_delay: "2s"
+  throttle:
+    rps: 8
+    burst: 16
+    batch_size: 50
+    concurrency: 2
+
+chains:
+  local_evm:
+    enabled: true
+    network_id: "local_evm"
+    internal_code: "LOCAL_EVM"
+    type: "evm"
+    start_block: 0
+    nodes:
+      - url: "http://127.0.0.1:8545"
+
+services:
+  port: 8091
+  worker:
+    regular:
+      enabled: true
+    rescanner:
+      enabled: false
+    manual:
+      enabled: false
+    catchup:
+      enabled: false
+    mempool:
+      enabled: false
+  nats:
+    url: ""
+  database:
+    url: "postgres://postgres@127.0.0.1:55432/postgres?sslmode=disable"
+  redis:
+    url: ""
+  kvstore:
+    type: "badger"
+    badger:
+      directory: "./data/badger"
+      prefix: "indexer"
+  bloomfilter:
+    type: "in_memory"
+    wallet_address_repo: "wallet_address"
+    batch_size: 1000
+    in_memory:
+      expected_items: 1000000
+      false_positive_rate: 0.001
+    sync:
+      enabled: true
+      interval: "2s"
+      batch_size: 500
